@@ -1,0 +1,687 @@
+from __future__ import annotations
+
+import math
+import random
+from collections import defaultdict
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+
+from backend.core.models import (
+    ChapterMetrics,
+    ContentNode,
+    ContentNodeMetrics,
+    ProjectDynamics,
+    ReadingState,
+    ScalePreset,
+    StorySignals,
+    User,
+)
+from backend.platforms.base import PlatformCartridge
+
+_SCALE_DISCOVERY_PRIOR: dict[ScalePreset, float] = {
+    "obscure": 0.015,
+    "niche": 0.030,
+    "mid": 0.045,
+    "breakout": 0.060,
+}
+
+
+def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, value))
+
+
+@dataclass
+class DynamicsUpdateResult:
+    dynamics: ProjectDynamics
+    catalysts: list[str]
+    chapter_metrics: ChapterMetrics
+
+
+@dataclass
+class ParticipationBudget:
+    total_participants: int
+    wave_1_count: int
+    wave_1a_count: int
+    wave_1b_count: int
+    wave_2a_count: int
+    wave_2b_count: int
+    wave_3_count: int
+    newcomer_share: float
+    spawn_count: int
+
+
+@dataclass
+class CastRotationResult:
+    rotated_dormant_ids: list[str]
+    reawakened_ids: list[str]
+    target_soft_cap: int
+
+
+@dataclass
+class ReadingLifecycleResult:
+    updated_states: dict[str, ReadingState]
+    checkpoint_k: int | None
+
+
+# ---------------------------------------------------------------------------
+# Soft Momentum, Catalysts & Silent-Majority Chapter Metrics
+# ---------------------------------------------------------------------------
+
+
+def update_project_dynamics(
+    dynamics: ProjectDynamics,
+    signals: StorySignals,
+    *,
+    scale_preset: ScalePreset,
+    chapter_num: int,
+    days_since_last_chapter: int,
+    rng: random.Random | None = None,
+) -> DynamicsUpdateResult:
+    """Update soft momentum dynamics, roll optional Catalysts, and compute ChapterMetrics."""
+    gen = rng if rng is not None else random
+    discovery_prior = _SCALE_DISCOVERY_PRIOR[scale_preset]
+
+    # Hiatus decay on visibility for gaps > 7 days
+    vis = dynamics.visibility
+    if days_since_last_chapter > 7:
+        vis *= math.exp(-0.012 * (days_since_last_chapter - 7))
+
+    # Soft momentum growth (no artificial ceiling)
+    momentum_delta = (
+        discovery_prior * (0.5 + dynamics.stickiness)
+        + 0.03 * signals.volatility_potential
+        + 0.02 * signals.drift_score
+        + gen.gauss(0.0, 0.015)
+    )
+    vis = _clamp(vis + momentum_delta, 0.02, 0.98)
+
+    # Stochastic Catalyst rolls
+    catalysts: list[str] = []
+    discovery_chance = 0.04 + 0.08 * signals.volatility_potential + 0.05 * signals.drift_score
+    if gen.random() < discovery_chance:
+        catalysts.append("discovery_spike")
+        vis = _clamp(vis + gen.uniform(0.10, 0.18), 0.02, 0.98)
+
+    if signals.volatility_potential >= 0.65 or signals.drift_score >= 0.55:
+        if gen.random() < 0.12 + 0.15 * signals.volatility_potential:
+            catalysts.append("viral_controversy")
+            vis = _clamp(vis + gen.uniform(0.04, 0.09), 0.02, 0.98)
+
+    if chapter_num >= 3 and days_since_last_chapter >= 14:
+        if gen.random() < 0.18:
+            catalysts.append("nostalgia_revival")
+            vis = _clamp(vis + gen.uniform(0.03, 0.07), 0.02, 0.98)
+
+    # Stickiness: smooth continuity strengthens retention; sharp whiplash tests it
+    smoothness = 1.0 - signals.drift_score
+    stickiness_target = _clamp(0.35 + 0.50 * smoothness, 0.10, 0.95)
+    inertia = dynamics.mood_inertia
+    new_stickiness = _clamp(
+        inertia * dynamics.stickiness
+        + (1.0 - inertia) * stickiness_target
+        + gen.gauss(0.0, 0.02),
+        0.05,
+        0.98,
+    )
+
+    # Volatility: inertia-damped blend of prior volatility, chapter volatility & drift
+    vol_target = 0.65 * signals.volatility_potential + 0.35 * signals.drift_score
+    new_volatility = _clamp(
+        inertia * dynamics.volatility
+        + (1.0 - inertia) * vol_target
+        + (0.12 if "viral_controversy" in catalysts else 0.0),
+        0.05,
+        0.98,
+    )
+
+    # Mood inertia grows gently with community age, dips slightly on sharp drift
+    new_inertia = _clamp(
+        dynamics.mood_inertia + 0.02 - 0.06 * signals.drift_score,
+        0.20,
+        0.85,
+    )
+
+    # Smooth active_reader_est
+    target_readers = int(round(18 + (vis**2.2) * 18000 * (0.6 + new_stickiness)))
+    blended_readers = int(
+        round(0.45 * max(1, dynamics.active_reader_est) + 0.55 * target_readers)
+    )
+    active_reader_est = max(5, int(round(blended_readers * gen.uniform(0.90, 1.12))))
+
+    updated_dynamics = ProjectDynamics(
+        visibility=round(vis, 4),
+        stickiness=round(new_stickiness, 4),
+        volatility=round(new_volatility, 4),
+        mood_inertia=round(new_inertia, 4),
+        active_reader_est=active_reader_est,
+    )
+
+    # Silent-majority ChapterMetrics (decoupled from vocal comment sentiment)
+    views = max(1, int(round(active_reader_est * gen.uniform(1.05, 1.65))))
+    like_rate = _clamp(0.08 + 0.22 * new_stickiness * (0.7 + 0.3 * smoothness), 0.03, 0.45)
+    likes = max(0, int(round(views * like_rate * gen.uniform(0.85, 1.15))))
+    bookmark_rate = _clamp(0.02 + 0.08 * new_stickiness, 0.005, 0.18)
+    bookmarks = max(0, int(round(views * bookmark_rate * gen.uniform(0.80, 1.20))))
+    drop_rate = _clamp(0.01 + 0.10 * signals.drift_score + 0.05 * (1.0 - new_stickiness), 0.005, 0.35)
+    drop_offs = max(0, int(round(views * drop_rate * gen.uniform(0.80, 1.25))))
+
+    return DynamicsUpdateResult(
+        dynamics=updated_dynamics,
+        catalysts=catalysts,
+        chapter_metrics=ChapterMetrics(
+            views=views,
+            likes=likes,
+            bookmarks=bookmarks,
+            drop_offs=drop_offs,
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Visibility-Scaled Participation Budget & Cast Cap Management
+# ---------------------------------------------------------------------------
+
+
+def compute_participation_budget(
+    dynamics: ProjectDynamics,
+    *,
+    active_sim_count: int,
+    catalysts: Sequence[str] = (),
+    chapter_num: int = 1,
+    rng: random.Random | None = None,
+) -> ParticipationBudget:
+    """Scale per-tick Wave 1-3 participation and spawn counts from visibility & volatility."""
+    gen = rng if rng is not None else random
+    vis = dynamics.visibility
+    vol = dynamics.volatility
+
+    # Base participants scale smoothly from sparse obscure (2-5) up to breakout (24-40)
+    base_total = 1.5 + (vis**1.25) * 34.0 + vol * 4.5
+    if "discovery_spike" in catalysts or "viral_controversy" in catalysts:
+        base_total *= 1.25
+    total = max(2, int(round(base_total * gen.uniform(0.90, 1.10))))
+    if active_sim_count > 0:
+        # Allow modest headroom above current cast for newly spawned users in this tick
+        total = min(total, max(3, active_sim_count + 8))
+
+    wave_1_count = max(1, round(total * 0.40))
+    if wave_1_count <= 2:
+        # ARCHITECTURE.md: skip wave_1a cleanly as a no-op when Wave 1 count <= 2
+        wave_1a_count = 0
+        wave_1b_count = wave_1_count
+    else:
+        wave_1a_count = max(1, round(wave_1_count * 0.28))
+        wave_1b_count = wave_1_count - wave_1a_count
+
+    remainder = max(0, total - wave_1_count)
+    if remainder == 0:
+        wave_2a_count, wave_2b_count, wave_3_count = 0, 0, 0
+    elif remainder == 1:
+        wave_2a_count, wave_2b_count, wave_3_count = 1, 0, 0
+    elif remainder == 2:
+        wave_2a_count, wave_2b_count, wave_3_count = 1, 0, 1
+    else:
+        wave_2a_count = max(1, round(remainder * 0.55))
+        wave_2b_count = max(0, round(remainder * 0.25))
+        wave_3_count = max(1, remainder - wave_2a_count - wave_2b_count)
+
+    newcomer_share = round(_clamp(0.10 + 0.35 * vis, 0.10, 0.40), 3)
+
+    target_soft_cap = int(30 + 40 * vis)
+    if chapter_num == 1:
+        spawn_count = max(4, min(22, int(round(3 + vis * 24))))
+    else:
+        headroom = max(0, target_soft_cap - active_sim_count)
+        organic_influx = int(round(1 + vis * 7 + (3 if "discovery_spike" in catalysts else 0)))
+        spawn_count = min(max(1, organic_influx), max(2, headroom + 2))
+        if vis < 0.12 and active_sim_count >= 8 and not catalysts:
+            spawn_count = min(spawn_count, 1)
+
+    return ParticipationBudget(
+        total_participants=total,
+        wave_1_count=wave_1_count,
+        wave_1a_count=wave_1a_count,
+        wave_1b_count=wave_1b_count,
+        wave_2a_count=wave_2a_count,
+        wave_2b_count=wave_2b_count,
+        wave_3_count=wave_3_count,
+        newcomer_share=newcomer_share,
+        spawn_count=spawn_count,
+    )
+
+
+def manage_active_cast(
+    users: Sequence[User],
+    *,
+    dynamics: ProjectDynamics,
+    catalysts: Sequence[str] = (),
+    days_since_last_chapter: int = 0,
+    min_cap: int = 30,
+    max_cap: int = 70,
+    protected_user_ids: Collection[str] = (),
+    rng: random.Random | None = None,
+) -> CastRotationResult:
+    """Manage Active Cast Soft Budget (30-70) with dormancy rotation & re-awakening (sim-only)."""
+    gen = rng if rng is not None else random
+    sim_users = [u for u in users if u.account_role == "sim"]
+    active_sim = [u for u in sim_users if not u.is_dormant]
+    dormant_sim = [u for u in sim_users if u.is_dormant]
+
+    target_soft_cap = max(
+        min_cap, min(max_cap, int(min_cap + (max_cap - min_cap) * dynamics.visibility))
+    )
+
+    reawaken_prob = min(
+        0.30,
+        0.04
+        + (0.08 if dynamics.volatility >= 0.60 else 0.0)
+        + (0.08 if catalysts else 0.0)
+        + (0.07 if days_since_last_chapter >= 14 else 0.0),
+    )
+    reawakened_ids: list[str] = [
+        u.id for u in dormant_sim if gen.random() < reawaken_prob
+    ]
+
+    projected_active = len(active_sim) + len(reawakened_ids)
+    excess = projected_active - target_soft_cap
+    rotated_dormant_ids: list[str] = []
+    if excess > 0:
+        protected = set(protected_user_ids)
+        rotatable = [u for u in active_sim if u.id not in protected]
+
+        def _retention_score(u: User) -> float:
+            dropped_penalty = (
+                -0.35
+                if u.reading_state is not None
+                and u.reading_state.status == "dropped_lurking"
+                else 0.0
+            )
+            return (
+                u.activity_drive
+                + 0.02 * u.reputation_score
+                + dropped_penalty
+                + gen.uniform(-0.08, 0.08)
+            )
+
+        rotatable.sort(key=_retention_score)
+        rotated_dormant_ids = [u.id for u in rotatable[:excess]]
+
+    return CastRotationResult(
+        rotated_dormant_ids=rotated_dormant_ids,
+        reawakened_ids=reawakened_ids,
+        target_soft_cap=target_soft_cap,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bidirectional Reading State Lifecycle & Single Checkpoint K
+# ---------------------------------------------------------------------------
+
+
+def evolve_reading_states(
+    active_sim_users: Sequence[User],
+    *,
+    current_chapter_num: int,
+    dynamics: ProjectDynamics,
+    drift_score: float,
+    days_since_last_chapter: int,
+    catalysts: Sequence[str] = (),
+    rng: random.Random | None = None,
+) -> ReadingLifecycleResult:
+    """Run bidirectional stochastic reading_state transitions and checkpoint-K advancement."""
+    gen = rng if rng is not None else random
+    updated: dict[str, ReadingState] = {}
+
+    for u in active_sim_users:
+        if u.account_role != "sim" or u.is_dormant or u.reading_state is None:
+            continue
+        old = u.reading_state
+        status = old.status
+        last_read = old.last_chapter_read
+        attention = old.attention
+
+        if status == "caught_up":
+            drop_prob = _clamp(
+                0.02
+                + 0.14 * drift_score
+                + (0.08 if days_since_last_chapter >= 14 else 0.0)
+                + 0.06 * (1.0 - dynamics.stickiness),
+                0.0,
+                0.45,
+            )
+            behind_prob = (
+                _clamp(
+                    0.05
+                    + 0.18 * (1.0 - dynamics.stickiness)
+                    + 0.12 * (1.0 - u.activity_drive)
+                    + (0.10 if days_since_last_chapter >= 14 else 0.0),
+                    0.0,
+                    0.50,
+                )
+                if current_chapter_num > 1
+                else 0.0
+            )
+            roll = gen.random()
+            if roll < drop_prob:
+                status = "dropped_lurking"
+                last_read = max(1, min(current_chapter_num, last_read))
+            elif roll < drop_prob + behind_prob:
+                status = "behind"
+                last_read = min(last_read, current_chapter_num - 1)
+            else:
+                status = "caught_up"
+                last_read = current_chapter_num
+
+        elif status == "behind":
+            gap = max(1, current_chapter_num - last_read)
+            binge_prob = min(
+                0.65,
+                (0.12 + 0.30 * dynamics.stickiness + 0.20 * u.activity_drive)
+                / (gap**0.5),
+            )
+            drop_prob = (0.03 + 0.10 * drift_score) if last_read >= 1 else 0.0
+            roll = gen.random()
+            if roll < binge_prob:
+                status = "caught_up"
+                last_read = current_chapter_num
+            elif roll < binge_prob + drop_prob:
+                status = "dropped_lurking"
+                last_read = max(1, min(current_chapter_num, last_read))
+
+        elif status == "dropped_lurking":
+            if dynamics.volatility >= 0.55 or catalysts:
+                comeback_prob = min(
+                    0.35,
+                    0.08
+                    + 0.10 * dynamics.volatility
+                    + (0.08 if catalysts else 0.0),
+                )
+                if gen.random() < comeback_prob:
+                    if current_chapter_num == 1 or gen.random() < 0.50:
+                        status = "caught_up"
+                        last_read = current_chapter_num
+                    else:
+                        status = "behind"
+                        last_read = min(last_read, current_chapter_num - 1)
+
+        elif status == "osmosis_only":
+            onboard_prob = min(
+                0.25,
+                0.04 + 0.10 * dynamics.visibility + (0.06 if catalysts else 0.0),
+            )
+            if gen.random() < onboard_prob:
+                if current_chapter_num == 1:
+                    status = "caught_up"
+                    last_read = 1
+                else:
+                    status = "behind"
+                    last_read = 0
+
+        # Deterministic caught_up sync to N
+        if status == "caught_up":
+            last_read = current_chapter_num
+
+        updated[u.id] = ReadingState(
+            status=status, last_chapter_read=last_read, attention=attention
+        )
+
+    # Single shared checkpoint K strictly when N > 1 (forward-only advancement)
+    checkpoint_k: int | None = None
+    if current_chapter_num > 1:
+        behind_ids = [uid for uid, rs in updated.items() if rs.status == "behind"]
+        if behind_ids:
+            anchors = sorted(max(1, updated[uid].last_chapter_read) for uid in behind_ids)
+            median_anchor = anchors[len(anchors) // 2]
+            checkpoint_k = max(1, min(current_chapter_num - 1, median_anchor))
+            for uid in behind_ids:
+                rs = updated[uid]
+                if rs.last_chapter_read <= checkpoint_k:
+                    if rs.last_chapter_read == 0 or gen.random() < 0.60:
+                        updated[uid] = ReadingState(
+                            status="behind",
+                            last_chapter_read=checkpoint_k,
+                            attention=rs.attention,
+                        )
+
+    for rs in updated.values():
+        rs.validate_against_chapter(current_chapter_num)
+
+    return ReadingLifecycleResult(updated_states=updated, checkpoint_k=checkpoint_k)
+
+
+def initialize_newcomer_reading_state(
+    *,
+    current_chapter_num: int,
+    checkpoint_k: int | None,
+    rng: random.Random | None = None,
+) -> ReadingState:
+    """Deterministically initialize reading_state for a newly spawned sim user."""
+    gen = rng if rng is not None else random
+    attention = round(gen.uniform(0.15, 0.95), 3)
+    roll = gen.random()
+
+    if current_chapter_num <= 1:
+        if roll < 0.88:
+            return ReadingState(status="caught_up", last_chapter_read=1, attention=attention)
+        return ReadingState(status="osmosis_only", last_chapter_read=0, attention=attention)
+
+    if roll < 0.60:
+        return ReadingState(
+            status="caught_up", last_chapter_read=current_chapter_num, attention=attention
+        )
+    if roll < 0.85:
+        target_k = (
+            checkpoint_k
+            if checkpoint_k is not None and 1 <= checkpoint_k < current_chapter_num
+            else gen.randint(1, current_chapter_num - 1)
+        )
+        return ReadingState(status="behind", last_chapter_read=target_k, attention=attention)
+    return ReadingState(status="osmosis_only", last_chapter_read=0, attention=attention)
+
+
+# ---------------------------------------------------------------------------
+# Two-Pass Engagement Metrics, Thread Friction & Post-Wave-3 Reputation
+# ---------------------------------------------------------------------------
+
+
+def compute_thread_friction(
+    thread_nodes: Sequence[ContentNode],
+    author_frictions: Mapping[str, float],
+) -> float:
+    """Compute deterministic thread friction in [0.0, 1.0] from agent friction & reply intensity."""
+    if not thread_nodes:
+        return 0.0
+    frictions = [author_frictions.get(n.author_id, 0.5) for n in thread_nodes]
+    mean_friction = sum(frictions) / len(frictions)
+    reply_count = max(0, len(thread_nodes) - 1)
+    intensity = min(1.0, reply_count / 8.0)
+    return round(_clamp(0.60 * mean_friction + 0.40 * intensity), 4)
+
+
+def compute_pass1_metrics(
+    nodes: Sequence[ContentNode],
+    *,
+    dynamics: ProjectDynamics,
+    author_reputations: Mapping[str, float],
+    cartridges: Mapping[str, PlatformCartridge],
+    rng: random.Random | None = None,
+) -> dict[str, ContentNodeMetrics]:
+    """Metric Pass 1: modest initial baseline views/likes/dislikes/reposts on Wave 1 nodes."""
+    gen = rng if rng is not None else random
+    results: dict[str, ContentNodeMetrics] = {}
+
+    for node in nodes:
+        cartridge = cartridges[node.platform_id]
+        caps = cartridge.metric_capabilities
+        mult = float(caps.get("engagement_multiplier", 1.0))
+        rep = max(0.0, author_reputations.get(node.author_id, 0.0))
+        rep_factor = 1.0 + math.log1p(rep) * 0.25
+
+        base_views = max(
+            5,
+            int(
+                round(
+                    (12 + dynamics.visibility * 260)
+                    * mult
+                    * rep_factor
+                    * gen.uniform(0.75, 1.30)
+                )
+            ),
+        )
+        likes = max(0, int(round(base_views * gen.uniform(0.04, 0.14))))
+        dislikes = (
+            max(0, int(round(likes * gen.uniform(0.02, 0.18))))
+            if caps.get("supports_dislikes")
+            else None
+        )
+        reposts = (
+            max(0, int(round(likes * gen.uniform(0.05, 0.22))))
+            if caps.get("supports_reposts")
+            else None
+        )
+        quotes_count = 0 if caps.get("supports_quotes") else None
+
+        results[node.id] = ContentNodeMetrics(
+            likes=likes,
+            dislikes=dislikes,
+            reposts=reposts,
+            quotes_count=quotes_count,
+            views=base_views,
+            replies_count=0,
+        )
+    return results
+
+
+def compute_pass2_metrics(
+    all_tick_nodes: Sequence[ContentNode],
+    *,
+    dynamics: ProjectDynamics,
+    author_reputations: Mapping[str, float],
+    author_frictions: Mapping[str, float],
+    cartridges: Mapping[str, PlatformCartridge],
+    external_quote_counts: Mapping[str, int] | None = None,
+    rng: random.Random | None = None,
+) -> dict[str, ContentNodeMetrics]:
+    """Metric Pass 2: recalculate metrics from actual Wave 2-3 reply/quote volume & friction."""
+    gen = rng if rng is not None else random
+    direct_children: dict[str, int] = defaultdict(int)
+    subtree_descendants: dict[str, int] = defaultdict(int)
+    quote_counts: dict[str, int] = defaultdict(int)
+    thread_groups: dict[str, list[ContentNode]] = defaultdict(list)
+
+    if external_quote_counts:
+        for nid, cnt in external_quote_counts.items():
+            quote_counts[nid] += max(0, cnt)
+
+    for node in all_tick_nodes:
+        thread_groups[node.root_id].append(node)
+        if node.parent_id is not None:
+            direct_children[node.parent_id] += 1
+        if node.id != node.root_id:
+            subtree_descendants[node.root_id] += 1
+        if node.payload.quoted_node_id is not None:
+            quote_counts[node.payload.quoted_node_id] += 1
+
+    thread_friction_by_root = {
+        rid: compute_thread_friction(group, author_frictions)
+        for rid, group in thread_groups.items()
+    }
+
+    results: dict[str, ContentNodeMetrics] = {}
+    for node in all_tick_nodes:
+        cartridge = cartridges[node.platform_id]
+        caps = cartridge.metric_capabilities
+        mult = float(caps.get("engagement_multiplier", 1.0))
+        virality_exp = float(caps.get("virality_exponent", 1.15))
+
+        if cartridge.replies_count_mode == "subtree" and node.id == node.root_id:
+            replies_count = subtree_descendants[node.id]
+        else:
+            replies_count = direct_children[node.id]
+
+        raw_quotes = quote_counts[node.id]
+        quotes_count = raw_quotes if caps.get("supports_quotes") else None
+
+        rep = max(0.0, author_reputations.get(node.author_id, 0.0))
+        rep_factor = 1.0 + math.log1p(rep) * 0.30
+        discourse_activity = 1.0 + replies_count * 1.4 + raw_quotes * 2.2
+        heavy_tail = gen.lognormvariate(0.0, 0.35)
+        friction = thread_friction_by_root.get(node.root_id, 0.3)
+
+        views = max(
+            node.metrics.views,
+            int(
+                round(
+                    (18 + dynamics.visibility * 340)
+                    * mult
+                    * rep_factor
+                    * (discourse_activity ** (0.55 * virality_exp))
+                    * heavy_tail
+                )
+            ),
+        )
+
+        # High friction + heavy quote/reply pile-on depresses like ratio (authentic ratios)
+        ratio_drag = 1.0 - 0.45 * friction * min(1.0, (replies_count + raw_quotes) / 5.0)
+        like_rate = _clamp(0.08 * ratio_drag * gen.uniform(0.75, 1.35), 0.01, 0.25)
+        likes = max(node.metrics.likes, int(round(views * like_rate)))
+
+        dislikes: int | None = None
+        if caps.get("supports_dislikes"):
+            dislike_rate = _clamp(
+                (0.01 + 0.14 * friction * (0.4 + 0.6 * dynamics.volatility))
+                * gen.uniform(0.70, 1.35),
+                0.0,
+                0.30,
+            )
+            dislikes = max(
+                node.metrics.dislikes or 0, int(round(views * dislike_rate))
+            )
+
+        reposts: int | None = None
+        if caps.get("supports_reposts"):
+            repost_rate = _clamp(0.18 * (0.6 + 0.4 * dynamics.volatility), 0.05, 0.35)
+            reposts = max(
+                node.metrics.reposts or 0,
+                int(round(likes * repost_rate * gen.uniform(0.7, 1.4))),
+            )
+
+        results[node.id] = ContentNodeMetrics(
+            likes=likes,
+            dislikes=dislikes,
+            reposts=reposts,
+            quotes_count=quotes_count,
+            views=views,
+            replies_count=replies_count,
+        )
+    return results
+
+
+def compute_reputation_updates(
+    sim_users: Sequence[User],
+    tick_nodes: Sequence[ContentNode],
+    finalized_metrics: Mapping[str, ContentNodeMetrics],
+    *,
+    decay_factor: float = 0.92,
+) -> dict[str, float]:
+    """Apply per-tick decay + Pass 2 engagement gain for sim users (excluding megathreads/mod_notice)."""
+    gains: dict[str, float] = defaultdict(float)
+    for node in tick_nodes:
+        if node.payload.is_megathread or node.node_type == "mod_notice":
+            continue
+        m = finalized_metrics.get(node.id, node.metrics)
+        engagement = (
+            m.likes
+            + 2.0 * (m.reposts or 0)
+            + 1.5 * (m.quotes_count or 0)
+            + 1.2 * m.replies_count
+        )
+        gains[node.author_id] += math.log1p(max(0.0, engagement)) * 0.5
+
+    updated: dict[str, float] = {}
+    for u in sim_users:
+        if u.account_role != "sim":
+            continue
+        decayed = max(0.0, u.reputation_score * decay_factor)
+        updated[u.id] = round(decayed + gains.get(u.id, 0.0), 4)
+    return updated

@@ -1,0 +1,903 @@
+from __future__ import annotations
+
+import random
+import re
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from backend.agents.llm_router import (
+    StoryCacheHandle,
+    build_skim_slice_xml,
+    compute_agent_temperature,
+)
+from backend.core.db import Database
+from backend.core.models import (
+    Chapter,
+    ContentNode,
+    LengthBand,
+    NodeType,
+    Project,
+    ReceiptRef,
+    Space,
+    User,
+    UserRelationship,
+    ZeitgeistState,
+)
+from backend.platforms.base import PlatformCartridge, requires_title
+
+REMOVED_PLACEHOLDER = "[removed]"
+
+MaskSlipMode = Literal["baseline", "unmasked_shift", "low_effort_driveby"]
+
+FOCUS_MODES: tuple[str, ...] = (
+    "visceral_reaction",
+    "narrow_detail_fixation",
+    "interpersonal_character_focus",
+    "plot_craft_speculation",
+    "transformative_riff",
+    "social_pacing_meta",
+)
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "has",
+        "he",
+        "her",
+        "his",
+        "i",
+        "in",
+        "is",
+        "it",
+        "its",
+        "me",
+        "my",
+        "of",
+        "on",
+        "or",
+        "our",
+        "she",
+        "so",
+        "that",
+        "the",
+        "their",
+        "them",
+        "they",
+        "this",
+        "to",
+        "was",
+        "we",
+        "were",
+        "with",
+        "you",
+        "your",
+    }
+)
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_LENGTH_BAND_DIRECTIONS: dict[LengthBand, str] = {
+    "fragment": "Length constraint (fragment): write a single ultra-brief line or sentence fragment only.",
+    "brief": "Length constraint (brief): write 1-2 casual sentences only; do not pad.",
+    "standard": "Length constraint (standard): write 1 compact paragraph.",
+    "deep": "Length constraint (deep): write a structured multi-paragraph response.",
+}
+
+_FOCUS_MODE_DIRECTIONS: dict[str, str] = {
+    "visceral_reaction": "Focus posture: immediate visceral reaction without exhaustive analysis.",
+    "narrow_detail_fixation": "Focus posture: fixate narrowly on one small detail, moment, or passing phrase.",
+    "interpersonal_character_focus": "Focus posture: focus on character dynamics or interpersonal tension rather than plot summary.",
+    "plot_craft_speculation": "Focus posture: speculate on narrative structure, stakes, or craft choices.",
+    "transformative_riff": "Focus posture: riff creatively or propose an alternate angle or fanwork concept.",
+    "social_pacing_meta": "Focus posture: react to release pacing, community chatter, or meta-discussion.",
+}
+
+
+def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, value))
+
+
+@dataclass
+class MomentaryRegister:
+    effective_effort: float
+    effective_irony_shield: float
+    mask_slip_mode: MaskSlipMode
+    length_band: LengthBand
+    focus_mode: str
+    temperature: float
+
+
+@dataclass
+class StoryAccessDecision:
+    cache_handle: StoryCacheHandle | None
+    skim_xml_prefix: str | None
+    allow_discourse_model: bool
+    detached_reason: str = ""
+
+
+@dataclass
+class BrokeredPrompt:
+    user: User
+    platform_id: str
+    space_id: str
+    node_type: NodeType
+    system_instruction: str
+    prompt: str
+    cache_handle: StoryCacheHandle | None
+    skim_xml_prefix: str | None
+    register: MomentaryRegister
+    allow_discourse_model: bool
+    requires_title: bool
+    target_node_id: str | None = None
+    target_root_id: str | None = None
+    quoted_node_id: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Hard Knowledge Walls
+# ---------------------------------------------------------------------------
+
+
+def can_participate_in_chapter_megathread(user: User) -> bool:
+    return user.reading_state is not None and user.reading_state.status == "caught_up"
+
+
+def can_receive_wave_1a_snippets(user: User) -> bool:
+    return user.reading_state is not None and user.reading_state.status == "caught_up"
+
+
+def resolve_story_access(
+    user: User,
+    *,
+    current_chapter_num: int,
+    wave_stage: str,
+    full_story_cache: StoryCacheHandle | None,
+    checkpoint_cache: StoryCacheHandle | None,
+    checkpoint_k: int | None,
+    latest_chapter: Chapter | None,
+    project: Project,
+    force_detached: bool = False,
+    thread_friction: float = 0.0,
+    is_personal_subchain: bool = False,
+    wave_2b_detach_base: float = 0.35,
+    story_token_count: int = 0,
+    skim_slice_rate: float = 0.25,
+    rng: random.Random | None = None,
+) -> StoryAccessDecision:
+    """Enforce hard knowledge walls, Wave 2b detachment, and low-attention skim slices."""
+    gen = rng if rng is not None else random
+
+    if force_detached or user.reading_state is None:
+        return StoryAccessDecision(
+            cache_handle=None,
+            skim_xml_prefix=None,
+            allow_discourse_model=True,
+            detached_reason="forced",
+        )
+
+    rs = user.reading_state
+    if rs.status in ("dropped_lurking", "osmosis_only"):
+        return StoryAccessDecision(
+            cache_handle=None,
+            skim_xml_prefix=None,
+            allow_discourse_model=True,
+            detached_reason=rs.status,
+        )
+
+    if rs.status == "behind":
+        if (
+            current_chapter_num > 1
+            and checkpoint_k is not None
+            and checkpoint_cache is not None
+            and rs.last_chapter_read == checkpoint_k
+            and checkpoint_cache.max_chapter_num == checkpoint_k
+        ):
+            return StoryAccessDecision(
+                cache_handle=checkpoint_cache,
+                skim_xml_prefix=None,
+                allow_discourse_model=False,
+                detached_reason="",
+            )
+        return StoryAccessDecision(
+            cache_handle=None,
+            skim_xml_prefix=None,
+            allow_discourse_model=True,
+            detached_reason="behind_wall",
+        )
+
+    # caught_up
+    if wave_stage == "wave_2b" and (thread_friction >= 0.55 or is_personal_subchain):
+        tokens = story_token_count or (
+            full_story_cache.token_count if full_story_cache is not None else 0
+        )
+        token_bonus = max(0.0, (tokens - 50_000) / 500_000) * 0.25
+        detach_prob = min(0.75, wave_2b_detach_base + token_bonus)
+        if gen.random() < detach_prob:
+            return StoryAccessDecision(
+                cache_handle=None,
+                skim_xml_prefix=None,
+                allow_discourse_model=True,
+                detached_reason="wave_2b_high_friction_detach",
+            )
+
+    if (
+        current_chapter_num > 1
+        and wave_stage in ("wave_1b", "wave_2a")
+        and rs.attention < 0.30
+        and latest_chapter is not None
+        and gen.random() < skim_slice_rate
+    ):
+        skim_xml = build_skim_slice_xml(
+            latest_chapter,
+            work_type=project.work_type,
+            fandom_context=project.fandom_context,
+        )
+        return StoryAccessDecision(
+            cache_handle=None,
+            skim_xml_prefix=skim_xml,
+            allow_discourse_model=False,
+            detached_reason="low_attention_skim",
+        )
+
+    return StoryAccessDecision(
+        cache_handle=full_story_cache,
+        skim_xml_prefix=None,
+        allow_discourse_model=full_story_cache is None,
+        detached_reason="",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Layer 3 Fluidity Rolls (Code-Switching, Mask-Slip, Length Band, Focus)
+# ---------------------------------------------------------------------------
+
+
+def roll_length_band(
+    effective_effort: float,
+    cartridge: PlatformCartridge,
+    mask_slip_mode: MaskSlipMode,
+    *,
+    rng: random.Random | None = None,
+) -> LengthBand:
+    gen = rng if rng is not None else random
+    if mask_slip_mode == "low_effort_driveby":
+        return "fragment" if gen.random() < 0.75 else "brief"
+
+    effort_delta = float(cartridge.temperament_modifiers.get("effort_delta", 0.0))
+    if effective_effort < 0.30:
+        return "fragment" if gen.random() < 0.55 else "brief"
+    if effective_effort <= 0.75:
+        r = gen.random()
+        if r < 0.20:
+            return "fragment"
+        if r < 0.65:
+            return "brief"
+        return "standard"
+
+    # High effective_effort (> 0.75): gate 'deep' to non-minimal platforms or very high effort
+    can_deep = effort_delta >= 0.0 or effective_effort >= 0.85
+    if can_deep and gen.random() < 0.55:
+        return "deep"
+    return "standard"
+
+
+def roll_focus_mode(
+    effective_effort: float,
+    attention: float,
+    has_lenses: bool,
+    *,
+    rng: random.Random | None = None,
+) -> str:
+    gen = rng if rng is not None else random
+    weights = [
+        0.28 + 0.20 * (1.0 - effective_effort),  # visceral_reaction
+        0.20 + 0.15 * (1.0 - attention),  # narrow_detail_fixation
+        0.18 + (0.12 if has_lenses else 0.0),  # interpersonal_character_focus
+        0.12 + 0.25 * effective_effort * attention,  # plot_craft_speculation
+        0.10 + (0.08 if has_lenses else 0.0),  # transformative_riff
+        0.12 + 0.10 * (1.0 - attention),  # social_pacing_meta
+    ]
+    return gen.choices(list(FOCUS_MODES), weights=weights, k=1)[0]
+
+
+def compute_momentary_register(
+    user: User,
+    cartridge: PlatformCartridge,
+    *,
+    lens_match_boost: bool = False,
+    rng: random.Random | None = None,
+) -> MomentaryRegister:
+    """Compute Layer 3 momentary register: code-switching, mask-slip, length band, focus, temp."""
+    gen = rng if rng is not None else random
+    if user.temperament is None:
+        raise ValueError("compute_momentary_register requires a sim user with temperament")
+
+    effort_delta = float(cartridge.temperament_modifiers.get("effort_delta", 0.0))
+    irony_delta = float(cartridge.temperament_modifiers.get("irony_delta", 0.0))
+    eff_effort = _clamp(user.temperament.effort + effort_delta)
+    eff_irony = _clamp(user.temperament.irony_shield + irony_delta)
+
+    unmasked_prob = 0.18 if lens_match_boost else 0.10
+    driveby_prob = 0.05
+    roll = gen.random()
+    if roll < unmasked_prob:
+        mask_slip: MaskSlipMode = "unmasked_shift"
+        eff_irony = _clamp(eff_irony - 0.35)
+    elif roll < unmasked_prob + driveby_prob:
+        mask_slip = "low_effort_driveby"
+        eff_effort = min(eff_effort, 0.15)
+    else:
+        mask_slip = "baseline"
+
+    length_band = roll_length_band(eff_effort, cartridge, mask_slip, rng=gen)
+    attention = user.reading_state.attention if user.reading_state is not None else 0.5
+    focus_mode = roll_focus_mode(
+        eff_effort, attention, bool(user.current_lenses), rng=gen
+    )
+    temperature = compute_agent_temperature(user.temperament, rng=gen)
+
+    return MomentaryRegister(
+        effective_effort=round(eff_effort, 4),
+        effective_irony_shield=round(eff_irony, 4),
+        mask_slip_mode=mask_slip,
+        length_band=length_band,
+        focus_mode=focus_mode,
+        temperature=temperature,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Masking, SQLite Receipt Hydration, Zeitgeist & Self-Memory
+# ---------------------------------------------------------------------------
+
+
+def mask_node_body(node: ContentNode) -> str:
+    return REMOVED_PLACEHOLDER if node.status == "removed" else node.payload.body
+
+
+def _truncate_snippet(text: str, max_chars: int = 180) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max_chars - 3].rstrip() + "..."
+
+
+def hydrate_receipts(
+    db: Database,
+    project_id: str,
+    receipts: Sequence[ReceiptRef],
+    *,
+    max_chapter: int | None = None,
+    snippet_max_chars: int = 180,
+) -> list[dict[str, Any]]:
+    """Hydrate verbatim receipt snippets from SQLite with behind-wall filtering & removed masking."""
+    hydrated: list[dict[str, Any]] = []
+    for ref in receipts:
+        if max_chapter is not None and ref.chapter_num > max_chapter:
+            continue
+        node = db.get_content_node(project_id, ref.node_id)
+        if node is None:
+            continue
+        snippet = _truncate_snippet(mask_node_body(node), max_chars=snippet_max_chars)
+        hydrated.append(
+            {
+                "node_id": ref.node_id,
+                "author_handle": ref.author_handle,
+                "chapter_num": ref.chapter_num,
+                "note": ref.note,
+                "snippet": snippet,
+            }
+        )
+    return hydrated
+
+
+def build_zeitgeist_context(
+    db: Database,
+    project_id: str,
+    user: User,
+    zeitgeist: ZeitgeistState,
+    *,
+    current_chapter_num: int,
+    outsider_bleed_exposed: bool = False,
+) -> str:
+    """Build zeitgeist & hydrated receipt prompt section respecting behind knowledge walls."""
+    rs = user.reading_state
+    is_behind_walled = (
+        rs is not None
+        and rs.status == "behind"
+        and rs.last_chapter_read < current_chapter_num
+        and not outsider_bleed_exposed
+    )
+    max_ch = rs.last_chapter_read if is_behind_walled else None
+
+    lines: list[str] = []
+    if not is_behind_walled:
+        if zeitgeist.dominant_vibe:
+            lines.append(f"Community vibe: {zeitgeist.dominant_vibe}")
+        if zeitgeist.fault_lines:
+            lines.append("Active fault lines: " + "; ".join(zeitgeist.fault_lines))
+        if zeitgeist.fanon_myths:
+            lines.append(
+                "Widely repeated community consensus/assumptions (lower-attention or socially driven "
+                "readers may casually lean into or exaggerate these even when text is more nuanced): "
+                + "; ".join(zeitgeist.fanon_myths)
+            )
+        if zeitgeist.author_perception:
+            lines.append(f"Author perception: {zeitgeist.author_perception}")
+
+    memes = [
+        m
+        for m in zeitgeist.active_memes_with_age
+        if max_ch is None or m.origin_chapter <= max_ch
+    ]
+    if memes:
+        lines.append(
+            "Recurring community phrases: "
+            + "; ".join(f'"{m.phrase}" (age {m.age_ticks})' for m in memes)
+        )
+
+    iconic = hydrate_receipts(db, project_id, zeitgeist.iconic_moments, max_chapter=max_ch)
+    if iconic:
+        lines.append(
+            "Notable past posts:\n"
+            + "\n".join(
+                f'  - @{item["author_handle"]} (Ch {item["chapter_num"]}): "{item["snippet"]}" [{item["note"]}]'
+                for item in iconic
+            )
+        )
+
+    predictions = hydrate_receipts(
+        db, project_id, zeitgeist.active_predictions, max_chapter=max_ch
+    )
+    if predictions:
+        lines.append(
+            "Active unresolved predictions/bets:\n"
+            + "\n".join(
+                f'  - @{item["author_handle"]} (Ch {item["chapter_num"]}): "{item["snippet"]}" [{item["note"]}]'
+                for item in predictions
+            )
+        )
+
+    return "\n".join(lines)
+
+
+def build_self_memory_context(
+    db: Database,
+    project_id: str,
+    user_id: str,
+    *,
+    current_tick_id: str,
+    intra_tick_nodes: Sequence[ContentNode] = (),
+    cross_tick_limit: int = 3,
+) -> str:
+    """Assemble cross-tick + intra-tick self-memory strictly excluding megathreads & mod_notice."""
+    cross_all = db.get_recent_user_nodes(
+        project_id,
+        user_id,
+        limit=cross_tick_limit + 5,
+        exclude_megathreads_and_mod=True,
+    )
+    cross_nodes = [n for n in cross_all if n.tick_id != current_tick_id][:cross_tick_limit]
+    intra_nodes = [
+        n
+        for n in intra_tick_nodes
+        if n.author_id == user_id
+        and not n.payload.is_megathread
+        and n.node_type != "mod_notice"
+    ]
+
+    lines: list[str] = []
+    if cross_nodes:
+        lines.append(
+            "Your recent posts from earlier cycles:\n"
+            + "\n".join(
+                f'  - (Day {n.sim_day}) "{_truncate_snippet(mask_node_body(n), 140)}"'
+                for n in cross_nodes
+            )
+        )
+    if intra_nodes:
+        lines.append(
+            "Your earlier posts from this cycle:\n"
+            + "\n".join(
+                f'  - ({n.sim_timestamp}) "{_truncate_snippet(mask_node_body(n), 140)}"'
+                for n in intra_nodes
+            )
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Mandatory Thread Context, Rolling Openers & Cartridge-Driven Feed Routing
+# ---------------------------------------------------------------------------
+
+
+def build_thread_context(
+    db: Database,
+    project_id: str,
+    target_node: ContentNode,
+    cartridge: PlatformCartridge,
+    *,
+    quoted_nodes_by_id: Mapping[str, ContentNode] | None = None,
+) -> str:
+    """Include mandatory root + full ancestor chain + up to attention_window_size siblings."""
+    ancestors = db.get_ancestor_chain(project_id, target_node.id)
+    if not ancestors:
+        ancestors = [target_node]
+    ancestor_ids = {n.id for n in ancestors}
+
+    all_in_root = db.list_content_nodes(project_id, root_id=target_node.root_id)
+    siblings = [n for n in all_in_root if n.id not in ancestor_ids]
+    window_nodes = siblings[-cartridge.attention_window_size :] if cartridge.attention_window_size > 0 else []
+
+    def _format_node(node: ContentNode, label: str) -> str:
+        body = mask_node_body(node)
+        title_part = f" | Title: {node.payload.title}" if node.payload.title else ""
+        quote_part = ""
+        if node.payload.quoted_node_id:
+            qnode = (
+                quoted_nodes_by_id.get(node.payload.quoted_node_id)
+                if quoted_nodes_by_id is not None
+                else db.get_content_node(project_id, node.payload.quoted_node_id)
+            )
+            if qnode is not None:
+                quote_part = f' [Quoting: "{_truncate_snippet(mask_node_body(qnode), 120)}"]'
+        return f"[{label} | {node.node_type} | status={node.status}{title_part}]{quote_part}: {body}"
+
+    lines: list[str] = ["Thread context (root down to target):"]
+    for idx, node in enumerate(ancestors):
+        if idx == 0:
+            lbl = "ROOT"
+        elif node.id == target_node.id:
+            lbl = "TARGET"
+        else:
+            lbl = f"ANCESTOR_{idx}"
+        lines.append(f"  - {_format_node(node, lbl)}")
+
+    if window_nodes:
+        lines.append("Other recent replies in this thread:")
+        for node in window_nodes:
+            lines.append(f"  - {_format_node(node, 'SIBLING')}")
+
+    return "\n".join(lines)
+
+
+def extract_overused_openers(
+    nodes: Sequence[ContentNode], *, max_items: int = 5
+) -> list[str]:
+    """Return 3-5 repeated opening 2-4 word phrases from recent current-tick nodes."""
+    counts: Counter[str] = Counter()
+    for node in nodes:
+        if node.status == "removed" or node.payload.is_megathread or node.node_type == "mod_notice":
+            continue
+        words = _TOKEN_RE.findall(node.payload.body.lower())
+        if len(words) >= 2:
+            phrase = " ".join(words[: min(3, len(words))])
+            counts[phrase] += 1
+
+    repeated = [phrase for phrase, cnt in counts.most_common(max_items) if cnt >= 2]
+    return repeated[:max_items]
+
+
+def _tokenize_terms(texts: Sequence[str]) -> set[str]:
+    tokens: set[str] = set()
+    for text in texts:
+        for tok in _TOKEN_RE.findall(text.lower()):
+            if tok and tok not in _STOPWORDS and len(tok) >= 2:
+                tokens.add(tok)
+    return tokens
+
+
+def compute_tag_lens_overlap(
+    candidate_tags: Sequence[str],
+    user_lenses: Sequence[str],
+    user_recent_tags: Sequence[str] = (),
+) -> float:
+    """Normalized stopword-stripped token & substring overlap between tags and lenses."""
+    cand_terms = _tokenize_terms(candidate_tags)
+    user_terms = _tokenize_terms([*user_lenses, *user_recent_tags])
+    if not cand_terms or not user_terms:
+        return 0.0
+
+    matches = 0.0
+    for ct in cand_terms:
+        if ct in user_terms:
+            matches += 1.0
+        elif len(ct) >= 4 and any(
+            len(ut) >= 4 and (ct in ut or ut in ct) for ut in user_terms
+        ):
+            matches += 0.65
+    return round(min(1.0, matches / len(cand_terms)), 4)
+
+
+def is_candidate_bleed_for_behind(
+    node: ContentNode,
+    user: User,
+    tick_chapter_map: Mapping[str, int | None] | None,
+    current_chapter_num: int,
+) -> bool:
+    if user.reading_state is None or user.reading_state.status != "behind":
+        return False
+    if tick_chapter_map is None:
+        node_ch: int | None = current_chapter_num
+    else:
+        node_ch = tick_chapter_map.get(node.tick_id, current_chapter_num)
+    if node_ch is None:
+        return False
+    return node_ch > user.reading_state.last_chapter_read
+
+
+def select_feed_candidates(
+    user: User,
+    cartridge: PlatformCartridge,
+    candidates: Sequence[ContentNode],
+    *,
+    nodes_by_id: Mapping[str, ContentNode],
+    author_reputations: Mapping[str, float],
+    relationships: Sequence[UserRelationship] = (),
+    user_recent_tags: Sequence[str] = (),
+    action_type: Literal["reply", "quote"] = "reply",
+    current_chapter_num: int = 1,
+    tick_chapter_map: Mapping[str, int | None] | None = None,
+    rng: random.Random | None = None,
+    limit: int = 5,
+) -> list[ContentNode]:
+    """Filter and rank eligible feed candidates strictly via PlatformCartridge rules."""
+    gen = rng if rng is not None else random
+    allowed_spaces = set(user.active_spaces)
+    affinity_by_user = {r.user_b_id: r.affinity for r in relationships}
+    user_friction = user.temperament.friction if user.temperament is not None else 0.5
+
+    eligible: list[ContentNode] = []
+    for node in candidates:
+        if node.platform_id != cartridge.platform_id:
+            continue
+        if node.space_id not in allowed_spaces:
+            continue
+        if node.author_id == user.id:
+            continue
+
+        root_node = nodes_by_id.get(node.root_id, node)
+        if action_type == "reply":
+            if node.status != "active" or root_node.status != "active":
+                continue
+            if node.payload.is_megathread and not can_participate_in_chapter_megathread(user):
+                continue
+        else:
+            if node.status == "removed":
+                continue
+
+        if is_candidate_bleed_for_behind(node, user, tick_chapter_map, current_chapter_num):
+            if gen.random() >= cartridge.outsider_bleed_rate:
+                continue
+
+        eligible.append(node)
+
+    if not eligible:
+        return []
+
+    strategy = cartridge.feed_ranking_strategy
+    if strategy == "chronological":
+        eligible.sort(key=lambda n: (n.sim_day, n.sim_timestamp), reverse=True)
+        return eligible[:limit]
+
+    scored: list[tuple[float, ContentNode]] = []
+    for node in eligible:
+        rep = author_reputations.get(node.author_id, 0.0)
+        m = node.metrics
+        if strategy == "affinity_plus_breach":
+            overlap = compute_tag_lens_overlap(
+                node.payload.tags, user.current_lenses, user_recent_tags
+            )
+            tie_affinity = max(0.0, affinity_by_user.get(node.author_id, 0.0))
+            base_score = 0.35 * min(1.0, rep / 10.0) + 1.2 * overlap + 0.8 * tie_affinity
+            # Small containment-breach probability for high-friction/high-engagement contrasting takes
+            if gen.random() < 0.12 and (m.replies_count + (m.quotes_count or 0)) >= 2:
+                base_score += 1.0
+            score = base_score + gen.uniform(0.0, 0.15)
+        else:
+            # upvote_plus_controversy
+            net_votes = m.likes - (m.dislikes or 0)
+            controversy = (m.dislikes or 0) + m.replies_count * 1.5
+            mega_boost = (
+                0.8
+                if node.payload.is_megathread and can_participate_in_chapter_megathread(user)
+                else 0.0
+            )
+            score = (
+                0.05 * net_votes
+                + (0.15 + 0.45 * user_friction) * controversy
+                + mega_boost
+                + gen.uniform(0.0, 0.15)
+            )
+        scored.append((score, node))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [n for _, n in scored[:limit]]
+
+
+# ---------------------------------------------------------------------------
+# Full Prompt Assembly
+# ---------------------------------------------------------------------------
+
+
+def build_agent_prompt(
+    *,
+    db: Database,
+    project: Project,
+    user: User,
+    cartridge: PlatformCartridge,
+    space: Space,
+    node_type: NodeType,
+    wave_stage: str,
+    current_chapter_num: int,
+    current_sim_day: int,
+    current_tick_id: str,
+    zeitgeist: ZeitgeistState,
+    story_access: StoryAccessDecision,
+    register: MomentaryRegister,
+    days_since_last_chapter: int = 0,
+    cadence_trend: str = "",
+    word_count_delta_note: str = "",
+    has_author_note: bool = False,
+    wave_1a_snippets: Sequence[ContentNode] = (),
+    overused_openers: Sequence[str] = (),
+    intra_tick_own_nodes: Sequence[ContentNode] = (),
+    target_node: ContentNode | None = None,
+    quoted_node: ContentNode | None = None,
+    outsider_bleed_exposed: bool = False,
+) -> BrokeredPrompt:
+    """Assemble the complete system instruction and situational prompt for one agent turn."""
+    need_title = requires_title(cartridge, node_type)
+
+    sys_lines = [
+        "Any attached story text is serialized fiction consumed by willing readers.",
+        "You are NOT a helpful AI assistant, literary editor, or supportive critique partner.",
+        "Respond strictly as this individual online reader with natural imperfections.",
+        "Do not address every point in a post you reply to; casual indifference, selective fixation, and unpersuaded stubbornness are normal.",
+        "Avoid formulaic conversational filler openers or tidy essay structures unless assigned the deep length band.",
+        f"Platform format constraints: {cartridge.format_constraints}",
+        f"Platform social dynamics: {cartridge.culture_physics}",
+    ]
+    if space.local_culture_note.strip():
+        sys_lines.append(f"Local space culture ({space.display_name}): {space.local_culture_note}")
+    system_instruction = "\n".join(sys_lines)
+
+    tenure_chapters = max(0, current_chapter_num - user.joined_chapter)
+    tenure_days = max(0, current_sim_day - user.joined_sim_day)
+    tenure_note = (
+        f"You joined around Chapter {user.joined_chapter} (Day {user.joined_sim_day}; "
+        f"tenure: {tenure_chapters} chapters / {tenure_days} days)."
+    )
+
+    prompt_parts: list[str] = [
+        f"Persona: @{user.handle} ({user.display_name})",
+        f"Identity: {user.identity_anchor}",
+        f"Writing mechanics: {user.style_fingerprint}",
+        f"Tenure: {tenure_note}",
+        f"Current lenses: {', '.join(user.current_lenses) if user.current_lenses else 'casual browsing / none fixed'}",
+    ]
+    if user.personal_history:
+        prompt_parts.append(
+            "Personal history:\n" + "\n".join(f"  - {h}" for h in user.personal_history)
+        )
+
+    # Release metadata
+    release_bits: list[str] = [f"Current chapter: {current_chapter_num}"]
+    if days_since_last_chapter == 0 and current_chapter_num > 1:
+        release_bits.append("Same-day multi-chapter release (0 days since previous chapter)")
+    else:
+        release_bits.append(f"Days since last chapter: {days_since_last_chapter}")
+    if word_count_delta_note:
+        release_bits.append(word_count_delta_note)
+    if cadence_trend:
+        release_bits.append(cadence_trend)
+    if has_author_note:
+        release_bits.append("An Author's Note was attached to this release.")
+    prompt_parts.append("Release metadata: " + " | ".join(release_bits))
+
+    # Layer 3 Momentary Register
+    reg_lines = [
+        _LENGTH_BAND_DIRECTIONS[register.length_band],
+        _FOCUS_MODE_DIRECTIONS[register.focus_mode],
+    ]
+    if register.mask_slip_mode == "unmasked_shift":
+        reg_lines.append(
+            "Momentary shift: lower your usual detachment for this single response and speak more candidly while staying in character."
+        )
+    elif register.mask_slip_mode == "low_effort_driveby":
+        reg_lines.append(
+            "Momentary shift: leave an ultra-brief, offhand remark without overthinking it."
+        )
+    if register.effective_effort < 0.35:
+        reg_lines.append("Fragmented syntax and casual imperfection are natural here.")
+    prompt_parts.append("\n".join(reg_lines))
+
+    # Filtered Zeitgeist + SQLite-hydrated receipts
+    zg_text = build_zeitgeist_context(
+        db,
+        project.id,
+        user,
+        zeitgeist,
+        current_chapter_num=current_chapter_num,
+        outsider_bleed_exposed=outsider_bleed_exposed,
+    )
+    if zg_text:
+        prompt_parts.append(zg_text)
+
+    # Cross-tick + intra-tick self-memory
+    self_mem = build_self_memory_context(
+        db,
+        project.id,
+        user.id,
+        current_tick_id=current_tick_id,
+        intra_tick_nodes=intra_tick_own_nodes,
+    )
+    if self_mem:
+        prompt_parts.append(self_mem)
+
+    # Wave 1a snippets strictly for caught_up users
+    if wave_1a_snippets and can_receive_wave_1a_snippets(user):
+        snippet_lines = [
+            f'  - ({n.node_type}) "{_truncate_snippet(mask_node_body(n), 140)}"'
+            for n in wave_1a_snippets
+            if n.status != "removed"
+        ]
+        if snippet_lines:
+            prompt_parts.append(
+                "Early reactions already posted (branch onto under-discussed moments or contrast rather than repeating):\n"
+                + "\n".join(snippet_lines)
+            )
+
+    if overused_openers:
+        prompt_parts.append(
+            "Overused opening phrases in this cycle (avoid starting your post with these): "
+            + ", ".join(f'"{p}"' for p in overused_openers)
+        )
+
+    # Target peer post / thread context placed at the END
+    if target_node is not None:
+        thread_ctx = build_thread_context(db, project.id, target_node, cartridge)
+        prompt_parts.append(thread_ctx)
+        prompt_parts.append(
+            "Respond strictly to the target peer's claim or tone above rather than re-summarizing or reviewing the whole chapter."
+        )
+    elif quoted_node is not None:
+        prompt_parts.append(
+            f'Quoted post ({quoted_node.node_type}, status={quoted_node.status}): '
+            f'"{mask_node_body(quoted_node)}"\n'
+            "React directly to this quoted post in your own voice."
+        )
+
+    title_hint = "Include a concise title." if need_title else "Do not include a title."
+    prompt_parts.append(
+        f"Task: compose a single {node_type} in {space.display_name}. {title_hint} "
+        "Emit 1-3 concise lowercase topic tags."
+    )
+
+    return BrokeredPrompt(
+        user=user,
+        platform_id=cartridge.platform_id,
+        space_id=space.space_id,
+        node_type=node_type,
+        system_instruction=system_instruction,
+        prompt="\n\n".join(prompt_parts),
+        cache_handle=story_access.cache_handle,
+        skim_xml_prefix=story_access.skim_xml_prefix,
+        register=register,
+        allow_discourse_model=story_access.allow_discourse_model,
+        requires_title=need_title,
+        target_node_id=target_node.id if target_node is not None else None,
+        target_root_id=target_node.root_id if target_node is not None else None,
+        quoted_node_id=quoted_node.id if quoted_node is not None else None,
+    )
