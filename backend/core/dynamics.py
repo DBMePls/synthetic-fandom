@@ -7,6 +7,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from backend.core.models import (
+    AccountRole,
     ChapterMetrics,
     ContentNode,
     ContentNodeMetrics,
@@ -939,3 +940,283 @@ def evaluate_moderation_candidates(
 
     candidates.sort(key=lambda c: (-c.friction, c.root_id))
     return candidates
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Milestone 2: Time-Skip Decay, Human Metrics & Target Count Updates
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TimeSkipDecayResult:
+    dynamics: ProjectDynamics
+    catalysts: list[str]
+    reputation_updates: dict[str, float]
+    reading_state_updates: dict[str, ReadingState]
+    reawakened_ids: list[str]
+    checkpoint_k: int | None
+
+
+def compute_time_skip_decay(
+    dynamics: ProjectDynamics,
+    sim_users: Sequence[User],
+    *,
+    delta_days: int,
+    current_chapter_num: int,
+    days_since_last_chapter: int,
+    rng: random.Random | None = None,
+) -> TimeSkipDecayResult:
+    """Compute hiatus decay, Catalysts, dormant re-awakening & reading_state drift for time_skip."""
+    gen = rng if rng is not None else random
+    days = max(1, delta_days)
+
+    vis = _clamp(dynamics.visibility * math.exp(-0.015 * days), 0.02, 0.98)
+    vol = _clamp(dynamics.volatility * math.exp(-0.03 * days), 0.05, 0.98)
+    stickiness = dynamics.stickiness
+    if days_since_last_chapter >= 14:
+        stickiness = _clamp(
+            stickiness - 0.002 * min(30, days_since_last_chapter - 13), 0.08, 0.98
+        )
+
+    catalysts: list[str] = []
+    if (days_since_last_chapter >= 14 or days >= 7) and gen.random() < 0.22:
+        catalysts.append("nostalgia_revival")
+        vis = _clamp(vis + gen.uniform(0.03, 0.07), 0.02, 0.98)
+    if gen.random() < min(0.25, 0.04 + 0.01 * days):
+        catalysts.append("discovery_spike")
+        vis = _clamp(vis + gen.uniform(0.05, 0.12), 0.02, 0.98)
+    if days_since_last_chapter >= 21 and gen.random() < 0.25:
+        catalysts.append("hiatus_frustration")
+        vol = _clamp(vol + gen.uniform(0.06, 0.14), 0.05, 0.98)
+
+    target_readers = int(round(18 + (vis**2.2) * 18000 * (0.6 + stickiness)))
+    blended = int(
+        round(0.55 * max(1, dynamics.active_reader_est) + 0.45 * target_readers)
+    )
+    active_reader_est = max(5, blended)
+
+    updated_dynamics = ProjectDynamics(
+        visibility=round(vis, 4),
+        stickiness=round(stickiness, 4),
+        volatility=round(vol, 4),
+        mood_inertia=dynamics.mood_inertia,
+        active_reader_est=active_reader_est,
+    )
+
+    rep_decay = 0.97 ** max(1, days // 3)
+    reputation_updates: dict[str, float] = {}
+    reawakened_ids: list[str] = []
+    reawaken_prob = min(
+        0.30,
+        0.03 + (0.09 if catalysts else 0.0) + (0.06 if days >= 7 else 0.0),
+    )
+
+    sim_only = [u for u in sim_users if u.account_role == "sim"]
+    for u in sim_only:
+        reputation_updates[u.id] = round(max(0.0, u.reputation_score * rep_decay), 4)
+        if u.is_dormant and gen.random() < reawaken_prob:
+            reawakened_ids.append(u.id)
+
+    reawakened_set = set(reawakened_ids)
+    reading_updates: dict[str, ReadingState] = {}
+    checkpoint_k: int | None = None
+
+    if current_chapter_num >= 1:
+        active_pool = [
+            u
+            for u in sim_only
+            if (not u.is_dormant or u.id in reawakened_set)
+            and u.reading_state is not None
+        ]
+        for u in active_pool:
+            old = u.reading_state
+            assert old is not None
+            status = old.status
+            last_read = old.last_chapter_read
+            attention = old.attention
+
+            if status == "caught_up":
+                churn_prob = _clamp(
+                    0.015 * min(14, days) * (1.1 - stickiness), 0.0, 0.35
+                )
+                if gen.random() < churn_prob:
+                    status = "dropped_lurking"
+                    last_read = max(1, min(current_chapter_num, last_read))
+                else:
+                    last_read = current_chapter_num
+            elif status == "behind":
+                binge_prob = min(
+                    0.70,
+                    0.10
+                    + (0.18 if days >= 7 else 0.05)
+                    + (0.15 if catalysts else 0.0)
+                    + 0.15 * u.activity_drive,
+                )
+                if gen.random() < binge_prob:
+                    status = "caught_up"
+                    last_read = current_chapter_num
+            elif status == "osmosis_only":
+                onboard_prob = min(
+                    0.25,
+                    0.03 + (0.08 if catalysts else 0.0) + (0.05 if days >= 7 else 0.0),
+                )
+                if gen.random() < onboard_prob:
+                    if current_chapter_num == 1:
+                        status = "caught_up"
+                        last_read = 1
+                    else:
+                        status = "behind"
+                        last_read = 0
+
+            reading_updates[u.id] = ReadingState(
+                status=status, last_chapter_read=last_read, attention=attention
+            )
+
+        if current_chapter_num > 1:
+            behind_ids = [
+                uid for uid, rs in reading_updates.items() if rs.status == "behind"
+            ]
+            if behind_ids:
+                anchors = sorted(
+                    max(1, reading_updates[uid].last_chapter_read) for uid in behind_ids
+                )
+                checkpoint_k = max(
+                    1, min(current_chapter_num - 1, anchors[len(anchors) // 2])
+                )
+                for uid in behind_ids:
+                    rs = reading_updates[uid]
+                    if rs.last_chapter_read <= checkpoint_k and (
+                        rs.last_chapter_read == 0 or gen.random() < 0.60
+                    ):
+                        reading_updates[uid] = ReadingState(
+                            status="behind",
+                            last_chapter_read=checkpoint_k,
+                            attention=rs.attention,
+                        )
+
+        for rs in reading_updates.values():
+            rs.validate_against_chapter(current_chapter_num)
+
+    return TimeSkipDecayResult(
+        dynamics=updated_dynamics,
+        catalysts=catalysts,
+        reputation_updates=reputation_updates,
+        reading_state_updates=reading_updates,
+        reawakened_ids=reawakened_ids,
+        checkpoint_k=checkpoint_k,
+    )
+
+
+def compute_human_post_metrics(
+    node: ContentNode,
+    *,
+    author_role: AccountRole,
+    dynamics: ProjectDynamics,
+    cartridge: PlatformCartridge,
+    rng: random.Random | None = None,
+) -> ContentNodeMetrics:
+    """Compute baseline metrics for a human node; author clout applies ONLY to human_author."""
+    gen = rng if rng is not None else random
+    caps = cartridge.metric_capabilities
+    mult = float(caps.get("engagement_multiplier", 1.0))
+    # Strict isolation: human_burner receives ZERO author clout scaling
+    clout_factor = 1.85 if author_role == "human_author" else 1.0
+
+    views = max(
+        node.metrics.views,
+        max(
+            6,
+            int(
+                round(
+                    (14 + dynamics.visibility * 260)
+                    * mult
+                    * clout_factor
+                    * gen.uniform(0.85, 1.25)
+                )
+            ),
+        ),
+    )
+    like_rate = (
+        gen.uniform(0.10, 0.20)
+        if author_role == "human_author"
+        else gen.uniform(0.04, 0.12)
+    )
+    likes = max(node.metrics.likes, int(round(views * like_rate)))
+    dislikes: int | None = None
+    if caps.get("supports_dislikes"):
+        dislikes = max(
+            node.metrics.dislikes or 0,
+            int(round(likes * gen.uniform(0.02, 0.14))),
+        )
+    reposts: int | None = None
+    if caps.get("supports_reposts"):
+        reposts = max(
+            node.metrics.reposts or 0,
+            int(round(likes * gen.uniform(0.06, 0.22))),
+        )
+    quotes_count: int | None = (
+        (node.metrics.quotes_count or 0) if caps.get("supports_quotes") else None
+    )
+
+    return ContentNodeMetrics(
+        likes=likes,
+        dislikes=dislikes,
+        reposts=reposts,
+        quotes_count=quotes_count,
+        views=views,
+        replies_count=node.metrics.replies_count,
+    )
+
+
+def compute_target_count_updates(
+    new_nodes: Sequence[ContentNode],
+    existing_nodes_by_id: Mapping[str, ContentNode],
+    cartridges: Mapping[str, PlatformCartridge],
+) -> dict[str, ContentNodeMetrics]:
+    """Increment replies_count (per replies_count_mode) and target-gated quotes_count on targets."""
+    reply_deltas: dict[str, int] = defaultdict(int)
+    quote_deltas: dict[str, int] = defaultdict(int)
+
+    for node in new_nodes:
+        if node.parent_id is not None and node.parent_id in existing_nodes_by_id:
+            parent = existing_nodes_by_id[node.parent_id]
+            reply_deltas[parent.id] += 1
+            parent_cart = cartridges.get(parent.platform_id)
+            if (
+                parent_cart is not None
+                and parent_cart.replies_count_mode == "subtree"
+                and node.root_id != parent.id
+                and node.root_id in existing_nodes_by_id
+            ):
+                reply_deltas[node.root_id] += 1
+
+        qid = node.payload.quoted_node_id
+        if qid is not None and qid in existing_nodes_by_id:
+            target = existing_nodes_by_id[qid]
+            target_cart = cartridges.get(target.platform_id)
+            if target_cart is not None and target_cart.metric_capabilities.get(
+                "supports_quotes"
+            ):
+                quote_deltas[target.id] += 1
+
+    touched = set(reply_deltas.keys()) | set(quote_deltas.keys())
+    updates: dict[str, ContentNodeMetrics] = {}
+    for tid in touched:
+        target = existing_nodes_by_id[tid]
+        m = target.metrics
+        target_cart = cartridges.get(target.platform_id)
+        supports_quotes = bool(
+            target_cart and target_cart.metric_capabilities.get("supports_quotes")
+        )
+        new_quotes = (
+            (m.quotes_count or 0) + quote_deltas.get(tid, 0)
+            if supports_quotes
+            else None
+        )
+        updates[tid] = m.model_copy(
+            update={
+                "replies_count": m.replies_count + reply_deltas.get(tid, 0),
+                "quotes_count": new_quotes,
+            }
+        )
+    return updates

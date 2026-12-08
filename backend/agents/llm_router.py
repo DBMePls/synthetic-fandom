@@ -764,16 +764,23 @@ class StoryCacheSession:
         work_type: WorkType = "original",
         fandom_context: str = "",
         system_instruction: str = DEFAULT_FICTION_SYSTEM_INSTRUCTION,
-    ) -> StoryCacheHandle:
+        participating_caught_up_count: int | None = None,
+        min_participants_for_explicit_cache: int = 1,
+        ttl_minutes_override: int | None = None,
+    ) -> StoryCacheHandle | None:
         handle = await self._router.warm_story_cache(
             chapters,
             tracker=self._tracker,
             work_type=work_type,
             fandom_context=fandom_context,
             system_instruction=system_instruction,
+            participating_caught_up_count=participating_caught_up_count,
+            min_participants_for_explicit_cache=min_participants_for_explicit_cache,
+            ttl_minutes_override=ttl_minutes_override,
         )
-        self._handles.append(handle)
-        self._full_handle = handle
+        if handle is not None:
+            self._handles.append(handle)
+            self._full_handle = handle
         return handle
 
     async def get_or_rewarm_full_story(
@@ -835,6 +842,8 @@ class LLMRouter:
         openai_adapter: LLMProviderAdapter | None = None,
     ) -> None:
         self.config = config or LLMRouterConfig()
+        self._custom_gemini = gemini_adapter is not None
+        self._custom_openai = openai_adapter is not None
         self._gemini = gemini_adapter or GeminiProviderAdapter(
             api_key=self.config.gemini_api_key,
             safety_threshold=self.config.gemini_safety_threshold,
@@ -844,6 +853,20 @@ class LLMRouter:
             base_url=self.config.openai_base_url,
         )
         self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
+
+    def update_config(self, new_config: LLMRouterConfig) -> None:
+        self.config = new_config
+        self._semaphore = asyncio.Semaphore(new_config.max_concurrency)
+        if not self._custom_gemini:
+            self._gemini = GeminiProviderAdapter(
+                api_key=new_config.gemini_api_key,
+                safety_threshold=new_config.gemini_safety_threshold,
+            )
+        if not self._custom_openai:
+            self._openai = OpenAICompatProviderAdapter(
+                api_key=new_config.openai_api_key,
+                base_url=new_config.openai_base_url,
+            )
 
     def _adapter_for(self, provider: ProviderKind) -> LLMProviderAdapter:
         return self._gemini if provider == "gemini" else self._openai
@@ -918,7 +941,10 @@ class LLMRouter:
         fandom_context: str = "",
         system_instruction: str = DEFAULT_FICTION_SYSTEM_INSTRUCTION,
         cache_key: str | None = None,
-    ) -> StoryCacheHandle:
+        participating_caught_up_count: int | None = None,
+        min_participants_for_explicit_cache: int = 1,
+        ttl_minutes_override: int | None = None,
+    ) -> StoryCacheHandle | None:
         xml = build_full_story_xml(
             chapters, work_type=work_type, fandom_context=fandom_context
         )
@@ -929,13 +955,31 @@ class LLMRouter:
         token_count = await adapter.count_tokens(model=api_model, text=xml)
         self._check_context_limit(token_count, tracker)
 
+        if (
+            token_count >= self.config.min_explicit_cache_tokens
+            and participating_caught_up_count is not None
+            and participating_caught_up_count < min_participants_for_explicit_cache
+        ):
+            tracker.record_warning(
+                f"Skipped full-story cache ({token_count} tokens) because "
+                f"participating_caught_up_count={participating_caught_up_count} "
+                f"< {min_participants_for_explicit_cache}; routing story-detached."
+            )
+            return None
+
+        effective_ttl = (
+            ttl_minutes_override
+            if ttl_minutes_override is not None
+            else self.config.story_cache_ttl_minutes
+        )
+
         if provider == "gemini" and token_count >= self.config.min_explicit_cache_tokens:
             try:
                 cache_id, actual_tokens = await adapter.create_cache(
                     model=api_model,
                     verbatim_xml=xml,
                     system_instruction=system_instruction,
-                    ttl_minutes=self.config.story_cache_ttl_minutes,
+                    ttl_minutes=effective_ttl,
                 )
                 tracker.explicit_caches_created += 1
                 self._check_context_limit(actual_tokens, tracker)
@@ -947,7 +991,7 @@ class LLMRouter:
                     verbatim_xml=xml,
                     token_count=actual_tokens,
                     max_chapter_num=max_ch,
-                    ttl_minutes=self.config.story_cache_ttl_minutes,
+                    ttl_minutes=effective_ttl,
                     system_instruction=system_instruction,
                 )
             except Exception as exc:
@@ -964,7 +1008,7 @@ class LLMRouter:
             verbatim_xml=xml,
             token_count=token_count,
             max_chapter_num=max_ch,
-            ttl_minutes=self.config.story_cache_ttl_minutes,
+            ttl_minutes=effective_ttl,
             system_instruction=system_instruction,
         )
 

@@ -12,7 +12,7 @@ from backend.agents.broker import mask_node_body
 from backend.agents.llm_router import LLMRouter, LLMRouterConfig
 from backend.core.db import Database
 from backend.core.engine import SimulationEngine, TickExecutionError
-from backend.core.models import AccountRole, ScalePreset, WorkType
+from backend.core.models import AccountRole, NodeType, ScalePreset, WorkType
 from backend.platforms.registry import CartridgeRegistry, get_registry
 
 
@@ -31,6 +31,55 @@ class ChapterDropRequest(BaseModel):
     author_note: str = ""
     days_since_last_chapter_override: int | None = Field(default=None, ge=0)
     advance_clock: bool = True
+
+
+class TimeSkipRequest(BaseModel):
+    delta_days: int = Field(ge=1, le=365)
+
+
+class CreateBurnerRequest(BaseModel):
+    handle: str = Field(min_length=1)
+    display_name: str = ""
+
+
+class HumanInterventionRequest(BaseModel):
+    author_id: str = Field(min_length=1)
+    platform_id: str = Field(min_length=1)
+    space_id: str = Field(min_length=1)
+    node_type: NodeType
+    body: str = Field(min_length=1)
+    title: str | None = None
+    parent_id: str | None = None
+    quoted_node_id: str | None = None
+    force_aftermath: bool = False
+
+
+class UpdateSettingsRequest(BaseModel):
+    cache_story_model: str | None = None
+    discourse_model: str | None = None
+    structured_json_model: str | None = None
+    max_cached_calls_per_tick: int | None = Field(default=None, ge=0)
+    story_cache_ttl_minutes: int | None = Field(default=None, ge=1)
+    gemini_discourse_thinking_budget: int | None = Field(default=None, ge=0)
+    gemini_structured_thinking_budget: int | None = Field(default=None, ge=0)
+    openai_base_url: str | None = None
+    gemini_api_key: str | None = None
+    openai_api_key: str | None = None
+
+
+def _mask_settings(cfg: LLMRouterConfig) -> dict[str, Any]:
+    return {
+        "cache_story_model": cfg.cache_story_model,
+        "discourse_model": cfg.discourse_model,
+        "structured_json_model": cfg.structured_json_model,
+        "max_cached_calls_per_tick": cfg.max_cached_calls_per_tick,
+        "story_cache_ttl_minutes": cfg.story_cache_ttl_minutes,
+        "gemini_discourse_thinking_budget": cfg.gemini_discourse_thinking_budget,
+        "gemini_structured_thinking_budget": cfg.gemini_structured_thinking_budget,
+        "openai_base_url": cfg.openai_base_url,
+        "has_gemini_key": bool(cfg.gemini_api_key.strip()),
+        "has_openai_key": bool(cfg.openai_api_key.strip()),
+    }
 
 
 def health() -> dict[str, str]:
@@ -59,9 +108,16 @@ def create_app(
             db_initialized = True
         return db
 
+    runtime_router: LLMRouter | None = router
+
+    def _get_router() -> LLMRouter:
+        nonlocal runtime_router
+        if runtime_router is None:
+            runtime_router = LLMRouter(LLMRouterConfig.from_env())
+        return runtime_router
+
     def _get_engine() -> SimulationEngine:
-        active_router = router if router is not None else LLMRouter(LLMRouterConfig.from_env())
-        return SimulationEngine(_get_db(), active_router, registry=active_registry)
+        return SimulationEngine(_get_db(), _get_router(), registry=active_registry)
 
     fastapi_app = FastAPI(title="Fandom Sim")
     fastapi_app.add_middleware(
@@ -116,6 +172,13 @@ def create_app(
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found")
         zg = database.get_zeitgeist(project_id)
+        all_users = database.list_users(project_id)
+        human_accounts = [
+            u.model_dump()
+            for u in all_users
+            if u.account_role in ("human_author", "human_burner")
+        ]
+        pending_aftermath_count = len(database.list_pending_aftermath_ticks(project_id))
         return {
             "project": project.model_dump(),
             "spaces": [s.model_dump() for s in database.list_spaces(project_id)],
@@ -123,6 +186,8 @@ def create_app(
             "zeitgeist": zg.model_dump() if zg is not None else None,
             "eras": [e.model_dump() for e in database.list_eras(project_id)],
             "ticks": [t.model_dump() for t in database.list_ticks(project_id)],
+            "human_accounts": human_accounts,
+            "pending_aftermath_count": pending_aftermath_count,
         }
 
     @fastapi_app.get("/api/projects/{project_id}/chapters")
@@ -289,6 +354,122 @@ def create_app(
             raise HTTPException(status_code=404, detail="Project not found")
         rels = database.list_project_relationships(project_id, user_id=user_id)
         return [r.model_dump() for r in rels]
+
+    @fastapi_app.post("/api/projects/{project_id}/time-skip")
+    async def time_skip(project_id: str, req: TimeSkipRequest) -> dict[str, Any]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        engine = _get_engine()
+        try:
+            tick = await engine.run_time_skip(project_id, delta_days=req.delta_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TickExecutionError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": str(exc),
+                    "tick_id": exc.tick_id,
+                    "stage": exc.stage,
+                },
+            ) from exc
+        project = database.get_project(project_id)
+        return {
+            "project": project.model_dump() if project else None,
+            "tick": tick.model_dump(),
+        }
+
+    @fastapi_app.get("/api/projects/{project_id}/burners")
+    def list_burners(project_id: str) -> list[dict[str, Any]]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        burners = database.list_users(project_id, account_role="human_burner")
+        return [u.model_dump() for u in burners]
+
+    @fastapi_app.post("/api/projects/{project_id}/burners", status_code=201)
+    def create_burner(project_id: str, req: CreateBurnerRequest) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            burner = database.create_burner_account(
+                project_id, handle=req.handle, display_name=req.display_name
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return burner.model_dump()
+
+    @fastapi_app.post("/api/projects/{project_id}/interventions", status_code=201)
+    async def create_intervention(
+        project_id: str, req: HumanInterventionRequest
+    ) -> dict[str, Any]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        engine = _get_engine()
+        try:
+            tick = await engine.run_human_intervention(
+                project_id,
+                author_id=req.author_id,
+                platform_id=req.platform_id,
+                space_id=req.space_id,
+                node_type=req.node_type,
+                body=req.body,
+                title=req.title,
+                parent_id=req.parent_id,
+                quoted_node_id=req.quoted_node_id,
+                force_aftermath=req.force_aftermath,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TickExecutionError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": str(exc),
+                    "tick_id": exc.tick_id,
+                    "stage": exc.stage,
+                },
+            ) from exc
+        return {
+            "tick": tick.model_dump(),
+            "pending_aftermath_count": len(
+                database.list_pending_aftermath_ticks(project_id)
+            ),
+        }
+
+    @fastapi_app.post("/api/projects/{project_id}/consolidate")
+    async def consolidate_aftermath(project_id: str) -> dict[str, Any]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        engine = _get_engine()
+        tick = await engine.consolidate_pending_aftermath(project_id)
+        zg = database.get_zeitgeist(project_id)
+        return {
+            "consolidated": tick is not None,
+            "tick": tick.model_dump() if tick is not None else None,
+            "zeitgeist": zg.model_dump() if zg is not None else None,
+            "pending_aftermath_count": len(
+                database.list_pending_aftermath_ticks(project_id)
+            ),
+        }
+
+    @fastapi_app.get("/api/settings")
+    def get_settings() -> dict[str, Any]:
+        return _mask_settings(_get_router().config)
+
+    @fastapi_app.put("/api/settings")
+    def update_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
+        active = _get_router()
+        updates = req.model_dump(exclude_unset=True)
+        new_cfg = active.config.model_copy(update=updates)
+        active.update_config(new_cfg)
+        return _mask_settings(active.config)
 
     return fastapi_app
 

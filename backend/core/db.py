@@ -804,6 +804,46 @@ class Database:
                 raise KeyError(f"No human_author user found for project {project_id!r}")
             return self._row_to_user(row)
 
+    def create_burner_account(
+        self,
+        project_id: str,
+        *,
+        handle: str,
+        display_name: str = "",
+    ) -> User:
+        project = self.get_project(project_id)
+        if project is None:
+            raise KeyError(f"Unknown project_id: {project_id!r}")
+        clean_handle = handle.strip().lstrip("@")
+        if not clean_handle:
+            raise ValueError("Burner handle must be non-empty")
+        if self.get_user_by_handle(project_id, clean_handle) is not None:
+            raise ValueError(
+                f"Handle {clean_handle!r} already exists in project {project_id!r}"
+            )
+        user = User(
+            id=_new_id(),
+            project_id=project_id,
+            handle=clean_handle,
+            display_name=display_name.strip() or clean_handle,
+            account_role="human_burner",
+            joined_chapter=project.last_chapter_num,
+            joined_sim_day=project.sim_day,
+            is_dormant=False,
+            is_mod_spaces=[],
+            reputation_score=0.0,
+            activity_drive=0.0,
+            identity_anchor="",
+            style_fingerprint="",
+            temperament=None,
+            reading_state=None,
+            current_lenses=[],
+            personal_history=[],
+            active_platforms=[],
+            active_spaces=[],
+        )
+        return self.insert_user(user)
+
     def list_users(
         self,
         project_id: str,
@@ -1017,6 +1057,7 @@ class Database:
         chapter_num: int | None = None,
         metadata: TickMetadata | None = None,
         tick_id: str | None = None,
+        clock_advanced: bool = False,
     ) -> SimulationTick:
         tid = tick_id or _new_id()
         tick = SimulationTick(
@@ -1027,7 +1068,7 @@ class Database:
             last_completed_stage="",
             start_sim_day=start_sim_day,
             sim_day=sim_day,
-            clock_advanced=False,
+            clock_advanced=clock_advanced,
             chapter_num=chapter_num,
             metadata=metadata or TickMetadata(),
         )

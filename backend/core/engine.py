@@ -27,11 +27,14 @@ from backend.core.db import Database
 from backend.core.dynamics import (
     ParticipationBudget,
     assign_space_moderators,
+    compute_human_post_metrics,
     compute_participation_budget,
     compute_pass1_metrics,
     compute_pass2_metrics,
     compute_reputation_updates,
+    compute_target_count_updates,
     compute_thread_friction,
+    compute_time_skip_decay,
     evaluate_moderation_candidates,
     evolve_reading_states,
     manage_active_cast,
@@ -40,6 +43,7 @@ from backend.core.dynamics import (
 )
 from backend.core.models import (
     CANONICAL_STAGES,
+    AccountRole,
     Chapter,
     ContentNode,
     ContentNodeMetrics,
@@ -55,7 +59,11 @@ from backend.core.models import (
     ZeitgeistState,
 )
 from backend.core.signals import build_cadence_trend, extract_chapter_signals
-from backend.platforms.base import PlatformCartridge
+from backend.platforms.base import (
+    PlatformCartridge,
+    requires_title,
+    validate_node_type_for_account,
+)
 from backend.platforms.registry import CartridgeRegistry, get_registry
 
 _TS_RE = re.compile(r"^Day\s+(\d+)\s+(\d{2}):(\d{2})$")
@@ -271,6 +279,10 @@ class SimulationEngine:
             )
         refreshed = self.db.get_tick(tick.id)
         assert refreshed is not None
+        if refreshed.tick_type == "time_skip":
+            return await self._run_time_skip_pipeline(refreshed)
+        if refreshed.tick_type == "human_intervention":
+            return await self._run_human_intervention_pipeline(refreshed)
         return await self._run_chapter_drop_pipeline(
             refreshed, chapter_input=chapter_input
         )
@@ -1735,3 +1747,1146 @@ class SimulationEngine:
         completed = self.db.get_tick(tick.id)
         assert completed is not None
         return completed
+
+    # -----------------------------------------------------------------------
+    # Shared Aftermath Commit Helper (Used by time_skip, human_intervention, consolidate)
+    # -----------------------------------------------------------------------
+
+    async def _commit_aftermath_stage(
+        self,
+        tick: SimulationTick,
+        *,
+        project: Project,
+        current_chapter_num: int,
+        cartridges: Mapping[str, PlatformCartridge],
+        tracker: TickUsageTracker,
+        advance_clock: bool,
+    ) -> SimulationTick:
+        refreshed_tick = self.db.get_tick(tick.id)
+        assert refreshed_tick is not None
+        active_sim_after_rep = self.db.list_sim_users(project.id, active_only=True)
+        known_fig_candidates = select_known_figures(active_sim_after_rep)
+        aftermath_res = await run_aftermath(
+            self.db,
+            self.router,
+            project=project,
+            tick=refreshed_tick,
+            current_chapter_num=max(1, current_chapter_num),
+            cartridges=cartridges,
+            known_figure_candidates=known_fig_candidates,
+            tracker=tracker,
+        )
+        telemetry = tracker.to_tick_metadata_fields()
+        merged_cache_stats = {
+            **refreshed_tick.metadata.cache_stats,
+            **telemetry["cache_stats"],
+        }
+        merged_meta = refreshed_tick.metadata.model_copy(
+            update={
+                "token_usage": telemetry["token_usage"],
+                "cache_stats": merged_cache_stats,
+                "warnings": list(
+                    dict.fromkeys(
+                        [*refreshed_tick.metadata.warnings, *telemetry["warnings"]]
+                    )
+                ),
+                "errors": [*refreshed_tick.metadata.errors, *telemetry["errors"]],
+                "aftermath_pending": False,
+            }
+        )
+
+        sim_by_id_after = {u.id: u for u in active_sim_after_rep}
+        space_merge_uids = set(aftermath_res.founder_space_assignments.keys()) | set(
+            aftermath_res.voluntary_space_joins.keys()
+        )
+
+        with self.db.transaction() as conn:
+            for splinter in aftermath_res.new_splinter_spaces:
+                conn.execute(
+                    """
+                    INSERT INTO spaces (
+                        project_id, space_id, platform_id, display_name,
+                        is_default, is_active, local_culture_note, created_sim_day
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        splinter.project_id,
+                        splinter.space_id,
+                        splinter.platform_id,
+                        splinter.display_name,
+                        int(splinter.is_default),
+                        int(splinter.is_active),
+                        splinter.local_culture_note,
+                        splinter.created_sim_day,
+                    ),
+                )
+            if aftermath_res.new_era is not None:
+                era = aftermath_res.new_era
+                conn.execute(
+                    """
+                    INSERT INTO fandom_eras (
+                        id, project_id, era_index, title,
+                        chapter_range, sim_day_range, summary
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        era.id,
+                        era.project_id,
+                        era.era_index,
+                        era.title,
+                        era.chapter_range,
+                        era.sim_day_range,
+                        era.summary,
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT INTO zeitgeist_state (project_id, updated_sim_day, state_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    updated_sim_day = excluded.updated_sim_day,
+                    state_json = excluded.state_json
+                """,
+                (
+                    project.id,
+                    refreshed_tick.sim_day,
+                    aftermath_res.zeitgeist.model_dump_json(),
+                ),
+            )
+            for sid, note in aftermath_res.space_culture_notes.items():
+                conn.execute(
+                    """
+                    UPDATE spaces SET local_culture_note = ?
+                    WHERE project_id = ? AND space_id = ?
+                    """,
+                    (note, project.id, sid),
+                )
+            for uid, fields in aftermath_res.sim_user_updates.items():
+                if "personal_history" in fields:
+                    conn.execute(
+                        """
+                        UPDATE users SET personal_history_json = ?
+                        WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                        """,
+                        (json.dumps(fields["personal_history"]), uid, project.id),
+                    )
+                if "current_lenses" in fields:
+                    conn.execute(
+                        """
+                        UPDATE users SET current_lenses_json = ?
+                        WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                        """,
+                        (json.dumps(fields["current_lenses"]), uid, project.id),
+                    )
+                if "reading_state" in fields:
+                    conn.execute(
+                        """
+                        UPDATE users SET reading_state_json = ?
+                        WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                        """,
+                        (fields["reading_state"].model_dump_json(), uid, project.id),
+                    )
+            for uid in space_merge_uids:
+                existing_u = sim_by_id_after.get(uid)
+                if existing_u is None:
+                    continue
+                merged_spaces = list(
+                    dict.fromkeys(
+                        [
+                            *existing_u.active_spaces,
+                            *aftermath_res.founder_space_assignments.get(uid, ()),
+                            *aftermath_res.voluntary_space_joins.get(uid, ()),
+                        ]
+                    )
+                )
+                conn.execute(
+                    """
+                    UPDATE users SET active_spaces_json = ?
+                    WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                    """,
+                    (json.dumps(merged_spaces), uid, project.id),
+                )
+            touched_rel_users: set[str] = set()
+            for rel in aftermath_res.relationship_updates:
+                conn.execute(
+                    """
+                    INSERT INTO user_relationships (
+                        project_id, user_a_id, user_b_id,
+                        interaction_count, affinity, memory_note, last_sim_day
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id, user_a_id, user_b_id) DO UPDATE SET
+                        interaction_count = excluded.interaction_count,
+                        affinity = excluded.affinity,
+                        memory_note = excluded.memory_note,
+                        last_sim_day = excluded.last_sim_day
+                    """,
+                    (
+                        rel.project_id,
+                        rel.user_a_id,
+                        rel.user_b_id,
+                        rel.interaction_count,
+                        rel.affinity,
+                        rel.memory_note,
+                        rel.last_sim_day,
+                    ),
+                )
+                touched_rel_users.add(rel.user_a_id)
+            for ua_id in touched_rel_users:
+                rows = conn.execute(
+                    """
+                    SELECT user_b_id FROM user_relationships
+                    WHERE project_id = ? AND user_a_id = ?
+                    ORDER BY interaction_count DESC, ABS(affinity) DESC, last_sim_day DESC
+                    """,
+                    (project.id, ua_id),
+                ).fetchall()
+                to_drop = [r["user_b_id"] for r in rows[6:]]
+                if to_drop:
+                    placeholders = ",".join("?" for _ in to_drop)
+                    conn.execute(
+                        f"""
+                        DELETE FROM user_relationships
+                        WHERE project_id = ? AND user_a_id = ? AND user_b_id IN ({placeholders})
+                        """,
+                        [project.id, ua_id, *to_drop],
+                    )
+            for pending_tid in aftermath_res.swept_pending_tick_ids:
+                row = conn.execute(
+                    "SELECT metadata_json FROM simulation_ticks WHERE id = ?",
+                    (pending_tid,),
+                ).fetchone()
+                if row is not None:
+                    p_meta = TickMetadata.model_validate_json(
+                        row["metadata_json"] or "{}"
+                    ).model_copy(update={"aftermath_pending": False})
+                    conn.execute(
+                        "UPDATE simulation_ticks SET metadata_json = ? WHERE id = ?",
+                        (p_meta.model_dump_json(), pending_tid),
+                    )
+            if not refreshed_tick.clock_advanced:
+                if advance_clock:
+                    conn.execute(
+                        "UPDATE projects SET sim_day = ? WHERE id = ?",
+                        (refreshed_tick.sim_day, project.id),
+                    )
+                conn.execute(
+                    """
+                    UPDATE simulation_ticks
+                    SET last_completed_stage = 'aftermath',
+                        status = 'completed',
+                        clock_advanced = 1,
+                        metadata_json = ?
+                    WHERE id = ?
+                    """,
+                    (merged_meta.model_dump_json(), refreshed_tick.id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE simulation_ticks
+                    SET last_completed_stage = 'aftermath',
+                        status = 'completed',
+                        metadata_json = ?
+                    WHERE id = ?
+                    """,
+                    (merged_meta.model_dump_json(), refreshed_tick.id),
+                )
+        updated = self.db.get_tick(refreshed_tick.id)
+        assert updated is not None
+        return updated
+
+    # -----------------------------------------------------------------------
+    # B. "Pass Time" / Long-Tail & Hiatus Tick (tick_type = "time_skip")
+    # -----------------------------------------------------------------------
+
+    async def run_time_skip(
+        self,
+        project_id: str,
+        *,
+        delta_days: int,
+    ) -> SimulationTick:
+        if delta_days < 1:
+            raise ValueError(f"delta_days must be >= 1, got {delta_days}")
+        project = self.db.get_project(project_id)
+        if project is None:
+            raise KeyError(f"Unknown project_id: {project_id!r}")
+
+        tick = self.db.create_tick(
+            project_id=project_id,
+            tick_type="time_skip",
+            start_sim_day=project.sim_day,
+            sim_day=project.sim_day + delta_days,
+            chapter_num=None,
+            clock_advanced=False,
+            metadata=TickMetadata(
+                advance_clock=True,
+                cache_stats={"delta_days": delta_days},
+            ),
+        )
+        return await self._run_time_skip_pipeline(tick)
+
+    async def _run_time_skip_pipeline(self, tick: SimulationTick) -> SimulationTick:
+        stages = CANONICAL_STAGES["time_skip"]
+        last_idx = (
+            stages.index(tick.last_completed_stage)
+            if tick.last_completed_stage
+            else -1
+        )
+
+        def _should_run(stage: str) -> bool:
+            return stages.index(stage) > last_idx
+
+        tracker = self.router.create_usage_tracker()
+        current_stage = "init"
+        cartridges = {c.platform_id: c for c in self.registry.list_all()}
+        delta_days = max(
+            1,
+            int(
+                tick.metadata.cache_stats.get(
+                    "delta_days", max(1, tick.sim_day - tick.start_sim_day)
+                )
+            ),
+        )
+
+        try:
+            async with self.router.cache_session(tracker) as session:
+                project = self.db.get_project(tick.project_id)
+                assert project is not None
+
+                # 1. Stage 'time_skip_decay'
+                if _should_run("time_skip_decay"):
+                    current_stage = "time_skip_decay"
+                    all_sim = self.db.list_sim_users(project.id, active_only=False)
+                    days_since_last = (
+                        max(0, tick.sim_day - project.last_chapter_sim_day)
+                        if project.last_chapter_num > 0
+                        else 0
+                    )
+                    prior_chapters = self.db.list_chapters(project.id)
+                    author_user = self.db.get_human_author(project.id)
+                    author_nodes = [
+                        n
+                        for n in self.db.list_content_nodes(project.id)
+                        if n.author_id == author_user.id
+                        and n.sim_day >= project.last_chapter_sim_day
+                    ]
+                    cadence_trend = build_cadence_trend(
+                        prior_chapters,
+                        current_word_count=(
+                            prior_chapters[-1].word_count if prior_chapters else 0
+                        ),
+                        days_since_last_chapter=days_since_last,
+                        recent_human_author_posts=len(author_nodes),
+                    )
+                    decay_res = compute_time_skip_decay(
+                        project.dynamics,
+                        all_sim,
+                        delta_days=delta_days,
+                        current_chapter_num=project.last_chapter_num,
+                        days_since_last_chapter=days_since_last,
+                        rng=self.rng,
+                    )
+                    reawakened_set = set(decay_res.reawakened_ids)
+                    active_after = [
+                        u.model_copy(update={"is_dormant": False})
+                        if u.id in reawakened_set
+                        else u
+                        for u in all_sim
+                        if (not u.is_dormant or u.id in reawakened_set)
+                    ]
+                    spaces = self.db.list_spaces(project.id, active_only=True)
+                    mod_changes = assign_space_moderators(
+                        active_after, spaces, cartridges
+                    )
+
+                    new_cache_stats = dict(tick.metadata.cache_stats)
+                    new_cache_stats["checkpoint_k"] = decay_res.checkpoint_k
+                    new_meta = tick.metadata.model_copy(
+                        update={
+                            "days_since_last_chapter": days_since_last,
+                            "cadence_trend": cadence_trend,
+                            "catalysts": decay_res.catalysts,
+                            "cache_stats": new_cache_stats,
+                        }
+                    )
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE projects SET dynamics_json = ? WHERE id = ?",
+                            (decay_res.dynamics.model_dump_json(), project.id),
+                        )
+                        for uid, new_rep in decay_res.reputation_updates.items():
+                            conn.execute(
+                                """
+                                UPDATE users SET reputation_score = ?
+                                WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                                """,
+                                (new_rep, uid, project.id),
+                            )
+                        for uid in decay_res.reawakened_ids:
+                            conn.execute(
+                                """
+                                UPDATE users SET is_dormant = 0
+                                WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                                """,
+                                (uid, project.id),
+                            )
+                        for uid, rs in decay_res.reading_state_updates.items():
+                            conn.execute(
+                                """
+                                UPDATE users SET reading_state_json = ?
+                                WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                                """,
+                                (rs.model_dump_json(), uid, project.id),
+                            )
+                        for uid, mod_spaces in mod_changes.items():
+                            conn.execute(
+                                """
+                                UPDATE users SET is_mod_spaces_json = ?
+                                WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                                """,
+                                (json.dumps(mod_spaces), uid, project.id),
+                            )
+                        conn.execute(
+                            """
+                            UPDATE simulation_ticks
+                            SET last_completed_stage = 'time_skip_decay', metadata_json = ?
+                            WHERE id = ?
+                            """,
+                            (new_meta.model_dump_json(), tick.id),
+                        )
+                    tick = self.db.get_tick(tick.id)  # type: ignore[assignment]
+                    assert tick is not None
+
+                # Reload state after decay
+                project = self.db.get_project(tick.project_id)
+                assert project is not None
+                active_sim_users = self.db.list_sim_users(project.id, active_only=True)
+                spaces = self.db.list_spaces(project.id, active_only=True)
+                spaces_by_id = {s.space_id: s for s in spaces}
+                zeitgeist_rec = self.db.get_zeitgeist(project.id)
+                zeitgeist = zeitgeist_rec.state if zeitgeist_rec else ZeitgeistState()
+                eras = self.db.list_eras(project.id)
+                all_users = self.db.list_users(project.id)
+                handle_by_id = {u.id: u.handle for u in all_users}
+                author_roles_by_id: dict[str, AccountRole] = {
+                    u.id: u.account_role for u in all_users
+                }
+                all_relationships = self.db.list_project_relationships(project.id)
+                rels_by_user: dict[str, list[UserRelationship]] = defaultdict(list)
+                for rel in all_relationships:
+                    rels_by_user[rel.user_a_id].append(rel)
+                checkpoint_k: int | None = tick.metadata.cache_stats.get("checkpoint_k")
+                chapter_num = project.last_chapter_num
+
+                # 2. Stage 'time_skip_wave' (ambient mini-wave with lazy cache policy)
+                if _should_run("time_skip_wave"):
+                    current_stage = "time_skip_wave"
+                    wave_count = max(
+                        2, min(10, round(2 + project.dynamics.visibility * 10))
+                    )
+                    participants = self._sample_participants(
+                        active_sim_users,
+                        wave_count,
+                        newcomer_share=0.0,
+                        current_chapter_num=max(1, chapter_num),
+                    )
+
+                    # Lazy cache policy for time_skip_wave:
+                    # - checkpoint K warmed only if N > 1 and >= 2 participating behind users at K
+                    # - full story warmed above explicit threshold only if >= 2 participating caught_up users
+                    full_cache: StoryCacheHandle | None = None
+                    cp_cache: StoryCacheHandle | None = None
+                    if chapter_num >= 1 and participants:
+                        chapters_up_to_n = self.db.list_chapters(
+                            project.id, up_to_chapter_num=chapter_num
+                        )
+                        if chapters_up_to_n:
+                            caught_up_count = sum(
+                                1
+                                for u in participants
+                                if u.reading_state is not None
+                                and u.reading_state.status == "caught_up"
+                            )
+                            if caught_up_count > 0:
+                                full_cache = await session.warm_full_story(
+                                    chapters_up_to_n,
+                                    work_type=project.work_type,
+                                    fandom_context=project.fandom_context,
+                                    participating_caught_up_count=caught_up_count,
+                                    min_participants_for_explicit_cache=2,
+                                )
+                            if chapter_num > 1 and checkpoint_k is not None:
+                                behind_at_k = sum(
+                                    1
+                                    for u in participants
+                                    if u.reading_state is not None
+                                    and u.reading_state.status == "behind"
+                                    and u.reading_state.last_chapter_read == checkpoint_k
+                                )
+                                if behind_at_k > 0:
+                                    cp_cache = await session.warm_checkpoint(
+                                        chapters_up_to_n,
+                                        checkpoint_k,
+                                        chapter_num,
+                                        participating_behind_count=behind_at_k,
+                                        work_type=project.work_type,
+                                        fandom_context=project.fandom_context,
+                                    )
+
+                    all_project_nodes = self.db.list_content_nodes(project.id)
+                    nodes_by_id = {n.id: n for n in all_project_nodes}
+                    tick_chapter_map = {
+                        t.id: t.chapter_num for t in self.db.list_ticks(project.id)
+                    }
+                    rep_map = {u.id: u.reputation_score for u in active_sim_users}
+                    latest_chapter = (
+                        self.db.get_chapter(project.id, chapter_num)
+                        if chapter_num >= 1
+                        else None
+                    )
+
+                    ts_prompts: list[BrokeredPrompt] = []
+                    for u in participants:
+                        picked = self._pick_user_platform_and_space(u, spaces_by_id)
+                        if picked is None:
+                            continue
+                        cart, sp = picked
+                        ntype = sample_node_type_for_wave(
+                            u, cart, "time_skip_wave", rng=self.rng
+                        )
+                        target_node: ContentNode | None = None
+                        quoted_node: ContentNode | None = None
+                        bleed_exposed = False
+                        if ntype in ("reply", "quote"):
+                            action: Any = "quote" if ntype == "quote" else "reply"
+                            cands = select_feed_candidates(
+                                u,
+                                cart,
+                                all_project_nodes,
+                                nodes_by_id=nodes_by_id,
+                                author_reputations=rep_map,
+                                relationships=rels_by_user.get(u.id, ()),
+                                action_type=action,
+                                current_chapter_num=max(1, chapter_num),
+                                tick_chapter_map=tick_chapter_map,
+                                rng=self.rng,
+                                limit=5,
+                            )
+                            if cands:
+                                # Favor recent high-engagement fanwork or active threads
+                                cands.sort(
+                                    key=lambda n: (
+                                        1 if n.node_type == "fanwork" else 0,
+                                        n.metrics.likes + n.metrics.replies_count * 2,
+                                    ),
+                                    reverse=True,
+                                )
+                                chosen = cands[0]
+                                if ntype == "reply":
+                                    target_node = chosen
+                                else:
+                                    quoted_node = chosen
+                                bleed_exposed = is_candidate_bleed_for_behind(
+                                    chosen, u, tick_chapter_map, max(1, chapter_num)
+                                )
+                            else:
+                                standalone_types = [
+                                    nt
+                                    for nt in cart.allowed_node_types
+                                    if nt in ("post", "thread", "fanwork")
+                                ]
+                                ntype = (
+                                    standalone_types[0]
+                                    if standalone_types
+                                    else cart.allowed_node_types[0]
+                                )
+
+                        access = resolve_story_access(
+                            u,
+                            current_chapter_num=max(1, chapter_num),
+                            wave_stage="time_skip_wave",
+                            full_story_cache=full_cache,
+                            checkpoint_cache=cp_cache,
+                            checkpoint_k=checkpoint_k,
+                            latest_chapter=latest_chapter,
+                            project=project,
+                            force_detached=(chapter_num < 1),
+                            rng=self.rng,
+                        )
+                        reg = compute_momentary_register(u, cart, rng=self.rng)
+                        ts_prompts.append(
+                            build_agent_prompt(
+                                db=self.db,
+                                project=project,
+                                user=u,
+                                cartridge=cart,
+                                space=sp,
+                                node_type=ntype,
+                                wave_stage="time_skip_wave",
+                                current_chapter_num=max(1, chapter_num),
+                                current_sim_day=tick.sim_day,
+                                current_tick_id=tick.id,
+                                zeitgeist=zeitgeist,
+                                story_access=access,
+                                register=reg,
+                                days_since_last_chapter=tick.metadata.days_since_last_chapter,
+                                cadence_trend=tick.metadata.cadence_trend,
+                                target_node=target_node,
+                                quoted_node=quoted_node,
+                                relationships=rels_by_user.get(u.id, ()),
+                                handle_by_id=handle_by_id,
+                                author_roles_by_id=author_roles_by_id,
+                                eras=eras,
+                                outsider_bleed_exposed=bleed_exposed,
+                            )
+                        )
+
+                    ts_timestamps = [
+                        _format_sim_timestamp(tick.sim_day, 10 * 60 + idx * 15)
+                        for idx in range(max(1, len(ts_prompts)))
+                    ]
+                    wave_nodes = await generate_wave_nodes(
+                        self.router,
+                        ts_prompts,
+                        tick_id=tick.id,
+                        stage="time_skip_wave",
+                        sim_day=tick.sim_day,
+                        timestamps=ts_timestamps,
+                        current_chapter_num=max(1, chapter_num),
+                        tracker=tracker,
+                        allow_detached_overflow=True,
+                    )
+                    friction_map = {
+                        u.id: (u.temperament.friction if u.temperament else 0.5)
+                        for u in active_sim_users
+                    }
+                    new_metrics = compute_pass2_metrics(
+                        wave_nodes,
+                        dynamics=project.dynamics,
+                        author_reputations=rep_map,
+                        author_frictions=friction_map,
+                        cartridges=cartridges,
+                        relationships=all_relationships,
+                        rng=self.rng,
+                    )
+                    target_updates = compute_target_count_updates(
+                        wave_nodes, nodes_by_id, cartridges
+                    )
+                    merged_metrics = {**target_updates, **new_metrics}
+                    self.db.commit_stage_nodes(
+                        tick.id,
+                        "time_skip_wave",
+                        wave_nodes,
+                        metric_updates=merged_metrics or None,
+                    )
+
+                await session.evict_all()
+
+                # 3. Stage 'aftermath' (sweeps pending + advances projects.sim_day symmetrically)
+                if _should_run("aftermath"):
+                    current_stage = "aftermath"
+                    return await self._commit_aftermath_stage(
+                        tick,
+                        project=project,
+                        current_chapter_num=max(1, chapter_num),
+                        cartridges=cartridges,
+                        tracker=tracker,
+                        advance_clock=True,
+                    )
+
+        except Exception as exc:
+            self.db.fail_tick(tick.id, f"[{current_stage}] {exc}")
+            raise TickExecutionError(tick.id, current_stage, exc) from exc
+
+        completed = self.db.get_tick(tick.id)
+        assert completed is not None
+        return completed
+
+    # -----------------------------------------------------------------------
+    # C. Human Participation Tick (tick_type = "human_intervention")
+    # -----------------------------------------------------------------------
+
+    async def run_human_intervention(
+        self,
+        project_id: str,
+        *,
+        author_id: str,
+        platform_id: str,
+        space_id: str,
+        node_type: NodeType,
+        body: str,
+        title: str | None = None,
+        parent_id: str | None = None,
+        quoted_node_id: str | None = None,
+        force_aftermath: bool = False,
+        aftermath_coalesce_n: int = 3,
+    ) -> SimulationTick:
+        project = self.db.get_project(project_id)
+        if project is None:
+            raise KeyError(f"Unknown project_id: {project_id!r}")
+
+        author = self.db.get_user(project_id, author_id)
+        if author is None:
+            raise KeyError(f"Unknown author_id {author_id!r} in project {project_id!r}")
+        if author.account_role not in ("human_author", "human_burner"):
+            raise ValueError(
+                f"Human intervention requires human_author or human_burner, got {author.account_role!r}"
+            )
+
+        cartridge = self.registry.get(platform_id)
+        spaces = self.db.list_spaces(project_id, active_only=True)
+        space = next((s for s in spaces if s.space_id == space_id), None)
+        if space is None or space.platform_id != platform_id:
+            raise ValueError(
+                f"Space {space_id!r} is not an active space on platform {platform_id!r}"
+            )
+
+        # Safeguard #1: strictly enforce validate_node_type_for_account
+        # (author_post is allowed ONLY for human_author, NEVER human_burner)
+        if not validate_node_type_for_account(cartridge, node_type, author.account_role):
+            raise ValueError(
+                f"node_type={node_type!r} is not allowed for account_role={author.account_role!r} "
+                f"on platform {platform_id!r}"
+            )
+
+        clean_body = body.strip()
+        if not clean_body:
+            raise ValueError("body must be non-empty")
+
+        need_title = requires_title(cartridge, node_type)
+        clean_title = title.strip() if (title and title.strip()) else None
+        if need_title and not clean_title:
+            raise ValueError(
+                f"node_type={node_type!r} on platform {platform_id!r} requires a non-empty title"
+            )
+        if not need_title:
+            clean_title = None
+
+        root_id_for_reply: str | None = None
+        if node_type == "reply":
+            if not parent_id:
+                raise ValueError("parent_id is required when node_type == 'reply'")
+            parent_node = self.db.get_content_node(project_id, parent_id)
+            if parent_node is None:
+                raise ValueError(f"Unknown parent_id {parent_id!r}")
+            root_node = self.db.get_content_node(project_id, parent_node.root_id)
+            if root_node is None:
+                raise ValueError(f"Unknown root_id {parent_node.root_id!r}")
+            if parent_node.status != "active" or root_node.status != "active":
+                raise ValueError(
+                    f"Cannot reply to inactive/locked thread "
+                    f"(parent_status={parent_node.status!r}, root_status={root_node.status!r})"
+                )
+            if parent_node.platform_id != platform_id or parent_node.space_id != space_id:
+                raise ValueError("Reply parent must belong to the same platform and space")
+            root_id_for_reply = root_node.id
+        else:
+            if parent_id is not None:
+                raise ValueError(f"parent_id must be None for node_type={node_type!r}")
+
+        quoted_platform_id: str | None = None
+        if quoted_node_id is not None:
+            qnode = self.db.get_content_node(project_id, quoted_node_id)
+            if qnode is None:
+                raise ValueError(f"Unknown quoted_node_id {quoted_node_id!r}")
+            if qnode.status == "removed":
+                raise ValueError(f"Cannot quote removed node {quoted_node_id!r}")
+            if qnode.platform_id != platform_id:
+                quoted_platform_id = qnode.platform_id
+
+        tick = self.db.create_tick(
+            project_id=project_id,
+            tick_type="human_intervention",
+            start_sim_day=project.sim_day,
+            sim_day=project.sim_day,
+            chapter_num=None,
+            clock_advanced=True,
+            metadata=TickMetadata(
+                advance_clock=False,
+                cache_stats={
+                    "human_post_input": {
+                        "author_id": author.id,
+                        "platform_id": platform_id,
+                        "space_id": space_id,
+                        "node_type": node_type,
+                        "body": clean_body,
+                        "title": clean_title,
+                        "parent_id": parent_id,
+                        "root_id": root_id_for_reply,
+                        "quoted_node_id": quoted_node_id,
+                        "quoted_platform_id": quoted_platform_id,
+                        "force_aftermath": force_aftermath,
+                        "aftermath_coalesce_n": max(1, aftermath_coalesce_n),
+                    }
+                },
+            ),
+        )
+        return await self._run_human_intervention_pipeline(tick)
+
+    async def _run_human_intervention_pipeline(
+        self, tick: SimulationTick
+    ) -> SimulationTick:
+        stages = CANONICAL_STAGES["human_intervention"]
+        last_idx = (
+            stages.index(tick.last_completed_stage)
+            if tick.last_completed_stage
+            else -1
+        )
+
+        def _should_run(stage: str) -> bool:
+            return stages.index(stage) > last_idx
+
+        tracker = self.router.create_usage_tracker()
+        current_stage = "init"
+        cartridges = {c.platform_id: c for c in self.registry.list_all()}
+        hp_input = tick.metadata.cache_stats.get("human_post_input", {})
+        force_aftermath = bool(hp_input.get("force_aftermath", False))
+        coalesce_n = max(1, int(hp_input.get("aftermath_coalesce_n", 3)))
+
+        try:
+            async with self.router.cache_session(tracker) as session:
+                project = self.db.get_project(tick.project_id)
+                assert project is not None
+
+                # 1. Stage 'human_post'
+                if _should_run("human_post"):
+                    current_stage = "human_post"
+                    author = self.db.get_user(project.id, hp_input["author_id"])
+                    assert author is not None
+                    cart = cartridges[hp_input["platform_id"]]
+                    latest_min = _get_latest_minute_on_day(
+                        self.db, project.id, tick.sim_day
+                    )
+                    human_min = min(
+                        1439, (latest_min + 2) if latest_min is not None else 9 * 60
+                    )
+                    human_ts = _format_sim_timestamp(tick.sim_day, human_min)
+
+                    nid = uuid.uuid4().hex
+                    parent_id = hp_input.get("parent_id")
+                    root_id = hp_input.get("root_id") or nid
+
+                    human_node = ContentNode(
+                        id=nid,
+                        project_id=project.id,
+                        platform_id=hp_input["platform_id"],
+                        space_id=hp_input["space_id"],
+                        parent_id=parent_id,
+                        root_id=root_id,
+                        node_type=hp_input["node_type"],
+                        author_id=author.id,
+                        tick_id=tick.id,
+                        stage="human_post",
+                        sim_day=tick.sim_day,
+                        sim_timestamp=human_ts,
+                        payload=ContentNodePayload(
+                            title=hp_input.get("title"),
+                            body=hp_input["body"],
+                            tags=["community"],
+                            quoted_node_id=hp_input.get("quoted_node_id"),
+                            quoted_platform_id=hp_input.get("quoted_platform_id"),
+                            is_megathread=False,
+                        ),
+                        metrics=ContentNodeMetrics(),
+                        status="active",
+                    )
+                    baseline = compute_human_post_metrics(
+                        human_node,
+                        author_role=author.account_role,
+                        dynamics=project.dynamics,
+                        cartridge=cart,
+                        rng=self.rng,
+                    )
+                    human_node = human_node.model_copy(update={"metrics": baseline})
+                    existing_nodes_by_id = {
+                        n.id: n for n in self.db.list_content_nodes(project.id)
+                    }
+                    target_updates = compute_target_count_updates(
+                        [human_node], existing_nodes_by_id, cartridges
+                    )
+                    self.db.commit_stage_nodes(
+                        tick.id,
+                        "human_post",
+                        [human_node],
+                        metric_updates=target_updates or None,
+                    )
+
+                # 2. Stage 'reactive_wave'
+                if _should_run("reactive_wave"):
+                    current_stage = "reactive_wave"
+                    hp_nodes = self.db.list_content_nodes(
+                        project.id, tick_id=tick.id, stage="human_post"
+                    )
+                    if not hp_nodes:
+                        self.db.commit_stage_nodes(tick.id, "reactive_wave", [])
+                    else:
+                        human_node = hp_nodes[0]
+                        author = self.db.get_user(project.id, human_node.author_id)
+                        assert author is not None
+                        cart = cartridges[human_node.platform_id]
+                        spaces_by_id = {
+                            s.space_id: s
+                            for s in self.db.list_spaces(project.id, active_only=True)
+                        }
+                        sp = spaces_by_id[human_node.space_id]
+                        active_sim = self.db.list_sim_users(
+                            project.id, active_only=True
+                        )
+                        space_members = [
+                            u for u in active_sim if sp.space_id in u.active_spaces
+                        ]
+                        desired_reactors = (
+                            min(5, max(2, len(space_members)))
+                            if author.account_role == "human_author"
+                            else min(3, max(1, len(space_members)))
+                        )
+                        reactors = self._sample_participants(
+                            space_members,
+                            desired_reactors,
+                            newcomer_share=0.0,
+                            current_chapter_num=max(1, project.last_chapter_num),
+                        )
+
+                        # Lazily warm short-TTL story cache when canon context is needed
+                        full_cache: StoryCacheHandle | None = None
+                        chapter_num = project.last_chapter_num
+                        latest_chapter = (
+                            self.db.get_chapter(project.id, chapter_num)
+                            if chapter_num >= 1
+                            else None
+                        )
+                        if chapter_num >= 1 and any(
+                            u.reading_state is not None
+                            and u.reading_state.status == "caught_up"
+                            for u in reactors
+                        ):
+                            chapters_up_to_n = self.db.list_chapters(
+                                project.id, up_to_chapter_num=chapter_num
+                            )
+                            if chapters_up_to_n:
+                                full_cache = await session.warm_full_story(
+                                    chapters_up_to_n,
+                                    work_type=project.work_type,
+                                    fandom_context=project.fandom_context,
+                                    ttl_minutes_override=min(
+                                        10, self.router.config.story_cache_ttl_minutes
+                                    ),
+                                )
+
+                        zeitgeist_rec = self.db.get_zeitgeist(project.id)
+                        zeitgeist = (
+                            zeitgeist_rec.state if zeitgeist_rec else ZeitgeistState()
+                        )
+                        eras = self.db.list_eras(project.id)
+                        all_users = self.db.list_users(project.id)
+                        handle_by_id = {u.id: u.handle for u in all_users}
+                        author_roles_by_id: dict[str, AccountRole] = {
+                            u.id: u.account_role for u in all_users
+                        }
+                        all_relationships = self.db.list_project_relationships(
+                            project.id
+                        )
+                        rels_by_user: dict[str, list[UserRelationship]] = defaultdict(
+                            list
+                        )
+                        for rel in all_relationships:
+                            rels_by_user[rel.user_a_id].append(rel)
+
+                        reactive_prompts: list[BrokeredPrompt] = []
+                        for u in reactors:
+                            ntype = sample_node_type_for_wave(
+                                u, cart, "reactive_wave", rng=self.rng
+                            )
+                            if ntype == "quote" and "quote" in cart.allowed_node_types:
+                                t_node: ContentNode | None = None
+                                q_node: ContentNode | None = human_node
+                            elif "reply" in cart.allowed_node_types:
+                                ntype = "reply"
+                                t_node = human_node
+                                q_node = None
+                            else:
+                                t_node = None
+                                q_node = None
+
+                            access = resolve_story_access(
+                                u,
+                                current_chapter_num=max(1, chapter_num),
+                                wave_stage="reactive_wave",
+                                full_story_cache=full_cache,
+                                checkpoint_cache=None,
+                                checkpoint_k=None,
+                                latest_chapter=latest_chapter,
+                                project=project,
+                                force_detached=(chapter_num < 1),
+                                rng=self.rng,
+                            )
+                            reg = compute_momentary_register(u, cart, rng=self.rng)
+                            reactive_prompts.append(
+                                build_agent_prompt(
+                                    db=self.db,
+                                    project=project,
+                                    user=u,
+                                    cartridge=cart,
+                                    space=sp,
+                                    node_type=ntype,
+                                    wave_stage="reactive_wave",
+                                    current_chapter_num=max(1, chapter_num),
+                                    current_sim_day=tick.sim_day,
+                                    current_tick_id=tick.id,
+                                    zeitgeist=zeitgeist,
+                                    story_access=access,
+                                    register=reg,
+                                    target_node=t_node,
+                                    quoted_node=q_node,
+                                    relationships=rels_by_user.get(u.id, ()),
+                                    handle_by_id=handle_by_id,
+                                    author_roles_by_id=author_roles_by_id,
+                                    eras=eras,
+                                )
+                            )
+
+                        human_min = (
+                            _parse_minute_for_day(
+                                human_node.sim_timestamp, tick.sim_day
+                            )
+                            or 9 * 60
+                        )
+                        r_timestamps = [
+                            _format_sim_timestamp(
+                                tick.sim_day, min(1439, human_min + 2 + idx * 2)
+                            )
+                            for idx in range(max(1, len(reactive_prompts)))
+                        ]
+                        reactive_nodes = await generate_wave_nodes(
+                            self.router,
+                            reactive_prompts,
+                            tick_id=tick.id,
+                            stage="reactive_wave",
+                            sim_day=tick.sim_day,
+                            timestamps=r_timestamps,
+                            current_chapter_num=max(1, chapter_num),
+                            tracker=tracker,
+                            allow_detached_overflow=True,
+                        )
+
+                        existing_nodes_by_id = {
+                            n.id: n for n in self.db.list_content_nodes(project.id)
+                        }
+                        rep_map = {u.id: u.reputation_score for u in active_sim}
+                        friction_map = {
+                            u.id: (u.temperament.friction if u.temperament else 0.5)
+                            for u in active_sim
+                        }
+                        reactive_metrics = compute_pass2_metrics(
+                            reactive_nodes,
+                            dynamics=project.dynamics,
+                            author_reputations=rep_map,
+                            author_frictions=friction_map,
+                            cartridges=cartridges,
+                            relationships=all_relationships,
+                            rng=self.rng,
+                        )
+                        target_updates = compute_target_count_updates(
+                            reactive_nodes, existing_nodes_by_id, cartridges
+                        )
+                        merged_metrics = {**target_updates, **reactive_metrics}
+                        self.db.commit_stage_nodes(
+                            tick.id,
+                            "reactive_wave",
+                            reactive_nodes,
+                            metric_updates=merged_metrics or None,
+                        )
+
+                await session.evict_all()
+
+                # 3. Aftermath Throttling vs Immediate Consolidation
+                if _should_run("aftermath"):
+                    prior_pending = [
+                        t
+                        for t in self.db.list_pending_aftermath_ticks(project.id)
+                        if t.tick_type == "human_intervention" and t.id != tick.id
+                    ]
+                    should_consolidate = force_aftermath or (
+                        len(prior_pending) + 1 >= coalesce_n
+                    )
+                    if should_consolidate:
+                        current_stage = "aftermath"
+                        return await self._commit_aftermath_stage(
+                            tick,
+                            project=project,
+                            current_chapter_num=max(1, project.last_chapter_num),
+                            cartridges=cartridges,
+                            tracker=tracker,
+                            advance_clock=False,
+                        )
+                    else:
+                        refreshed_tick = self.db.get_tick(tick.id)
+                        assert refreshed_tick is not None
+                        telemetry = tracker.to_tick_metadata_fields()
+                        merged_meta = refreshed_tick.metadata.model_copy(
+                            update={
+                                "token_usage": telemetry["token_usage"],
+                                "cache_stats": {
+                                    **refreshed_tick.metadata.cache_stats,
+                                    **telemetry["cache_stats"],
+                                },
+                                "warnings": list(
+                                    dict.fromkeys(
+                                        [
+                                            *refreshed_tick.metadata.warnings,
+                                            *telemetry["warnings"],
+                                        ]
+                                    )
+                                ),
+                                "errors": [
+                                    *refreshed_tick.metadata.errors,
+                                    *telemetry["errors"],
+                                ],
+                                "aftermath_pending": True,
+                            }
+                        )
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                """
+                                UPDATE simulation_ticks
+                                SET status = 'completed', metadata_json = ?
+                                WHERE id = ?
+                                """,
+                                (merged_meta.model_dump_json(), tick.id),
+                            )
+
+        except Exception as exc:
+            self.db.fail_tick(tick.id, f"[{current_stage}] {exc}")
+            raise TickExecutionError(tick.id, current_stage, exc) from exc
+
+        completed = self.db.get_tick(tick.id)
+        assert completed is not None
+        return completed
+
+    async def consolidate_pending_aftermath(
+        self, project_id: str
+    ) -> SimulationTick | None:
+        """Execute 'aftermath' directly on the latest pending human_intervention tick."""
+        project = self.db.get_project(project_id)
+        if project is None:
+            raise KeyError(f"Unknown project_id: {project_id!r}")
+
+        pending = [
+            t
+            for t in self.db.list_pending_aftermath_ticks(project_id)
+            if t.tick_type == "human_intervention"
+        ]
+        if not pending:
+            return None
+
+        target_tick = pending[-1]
+        tracker = self.router.create_usage_tracker()
+        cartridges = {c.platform_id: c for c in self.registry.list_all()}
+        return await self._commit_aftermath_stage(
+            target_tick,
+            project=project,
+            current_chapter_num=max(1, project.last_chapter_num),
+            cartridges=cartridges,
+            tracker=tracker,
+            advance_clock=False,
+        )

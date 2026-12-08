@@ -14,6 +14,7 @@ from backend.agents.llm_router import (
 )
 from backend.core.db import Database
 from backend.core.models import (
+    AccountRole,
     Chapter,
     ContentNode,
     FandomEra,
@@ -610,6 +611,7 @@ def build_thread_context(
     cartridge: PlatformCartridge,
     *,
     quoted_nodes_by_id: Mapping[str, ContentNode] | None = None,
+    author_roles_by_id: Mapping[str, AccountRole] | None = None,
 ) -> str:
     """Include mandatory root + full ancestor chain + up to attention_window_size siblings."""
     ancestors = db.get_ancestor_chain(project_id, target_node.id)
@@ -633,7 +635,15 @@ def build_thread_context(
             )
             if qnode is not None:
                 quote_part = f' [Quoting: "{_truncate_snippet(mask_node_body(qnode), 120)}"]'
-        return f"[{label} | {node.node_type} | status={node.status}{title_part}]{quote_part}: {body}"
+        is_official_author = (
+            (
+                author_roles_by_id is not None
+                and author_roles_by_id.get(node.author_id) == "human_author"
+            )
+            or node.node_type == "author_post"
+        )
+        author_tag = " | OFFICIAL AUTHOR" if is_official_author else ""
+        return f"[{label} | {node.node_type} | status={node.status}{author_tag}{title_part}]{quote_part}: {body}"
 
     lines: list[str] = ["Thread context (root down to target):"]
     for idx, node in enumerate(ancestors):
@@ -839,6 +849,7 @@ def build_agent_prompt(
     quoted_platform_id: str | None = None,
     relationships: Sequence[UserRelationship] = (),
     handle_by_id: Mapping[str, str] | None = None,
+    author_roles_by_id: Mapping[str, AccountRole] | None = None,
     eras: Sequence[FandomEra] = (),
     outsider_bleed_exposed: bool = False,
 ) -> BrokeredPrompt:
@@ -972,7 +983,13 @@ def build_agent_prompt(
 
     # Target peer post / thread context placed at the END
     if target_node is not None:
-        thread_ctx = build_thread_context(db, project.id, target_node, cartridge)
+        thread_ctx = build_thread_context(
+            db,
+            project.id,
+            target_node,
+            cartridge,
+            author_roles_by_id=author_roles_by_id,
+        )
         prompt_parts.append(thread_ctx)
         prompt_parts.append(
             "Respond strictly to the target peer's claim or tone above rather than re-summarizing or reviewing the whole chapter."
@@ -983,8 +1000,16 @@ def build_agent_prompt(
             if quoted_platform_id and quoted_platform_id != cartridge.platform_id
             else ""
         )
+        is_official_quoted = (
+            (
+                author_roles_by_id is not None
+                and author_roles_by_id.get(quoted_node.author_id) == "human_author"
+            )
+            or quoted_node.node_type == "author_post"
+        )
+        author_label = " [OFFICIAL AUTHOR]" if is_official_quoted else ""
         prompt_parts.append(
-            f'Quoted post{origin_note} ({quoted_node.node_type}, status={quoted_node.status}): '
+            f'Quoted post{origin_note}{author_label} ({quoted_node.node_type}, status={quoted_node.status}): '
             f'"{mask_node_body(quoted_node)}"\n'
             "React directly to this quoted post in your own voice."
         )
