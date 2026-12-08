@@ -215,6 +215,8 @@ export function PwitterView({
   selectedTickId,
   onSelectTick,
 }: PlatformViewProps) {
+  const [sortMode, setSortMode] = useState<"top" | "latest">("top");
+
   const { topLevel, repliesByRoot } = useMemo(() => {
     const byRoot = new Map<string, FeedNode[]>();
     const roots: FeedNode[] = [];
@@ -238,8 +240,17 @@ export function PwitterView({
       }
     }
     roots.reverse();
+    if (sortMode === "top") {
+      const activityScore = (n: FeedNode): number =>
+        n.metrics.replies_count * 3 +
+        (n.metrics.quotes_count ?? 0) * 3 +
+        n.metrics.likes +
+        (n.metrics.reposts ?? 0) * 2 +
+        (n.quoted_node ? 4 : 0);
+      roots.sort((a, b) => activityScore(b) - activityScore(a));
+    }
     return { topLevel: roots, repliesByRoot: byRoot };
-  }, [nodes]);
+  }, [nodes, sortMode]);
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
@@ -253,18 +264,45 @@ export function PwitterView({
           </p>
         </div>
 
-        <select
-          value={selectedTickId}
-          onChange={(e) => onSelectTick(e.target.value)}
-          className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
-        >
-          <option value="">All Cycles</option>
-          {ticks.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.chapter_num ? `Ch ${t.chapter_num}` : t.tick_type} (Day {t.start_sim_day})
-            </option>
-          ))}
-        </select>
+        <div className="flex items-center gap-2">
+          <div className="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setSortMode("top")}
+              className={`rounded px-2 py-0.5 font-medium transition ${
+                sortMode === "top"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Top / Active
+            </button>
+            <button
+              type="button"
+              onClick={() => setSortMode("latest")}
+              className={`rounded px-2 py-0.5 font-medium transition ${
+                sortMode === "latest"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Latest
+            </button>
+          </div>
+
+          <select
+            value={selectedTickId}
+            onChange={(e) => onSelectTick(e.target.value)}
+            className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
+          >
+            <option value="">All Cycles</option>
+            {ticks.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.chapter_num ? `Ch ${t.chapter_num}` : t.tick_type} (Day {t.start_sim_day})
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {topLevel.length === 0 ? (

@@ -153,9 +153,14 @@ def test_two_chapter_drop_daily_override_and_same_day_timestamps(tmp_db: Databas
         assert t1.start_sim_day == 0
         assert t1.sim_day == 1
         assert tmp_db.get_project(p.id).sim_day == 1
-        # Explicit cache created and evicted cleanly in finally
+        # Explicit cache created and evicted cleanly BEFORE aftermath persisted TickMetadata
         assert len(adapter.created_caches) >= 1
         assert set(adapter.created_caches) == set(adapter.deleted_caches)
+        assert t1.metadata.cache_stats["explicit_caches_created"] >= 1
+        assert (
+            t1.metadata.cache_stats["explicit_caches_created"]
+            == t1.metadata.cache_stats["explicit_caches_evicted"]
+        )
 
         # Chapter 2 with exact daily override=1 -> start_sim_day=1 (no clamping!), sim_day=2
         t2 = await engine.run_chapter_drop(

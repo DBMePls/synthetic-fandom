@@ -750,9 +750,12 @@ class StoryCacheSession:
     async def __aenter__(self) -> StoryCacheSession:
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    async def evict_all(self) -> None:
         for handle in self._handles:
             await self._router.evict_cache(handle, tracker=self._tracker)
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.evict_all()
 
     async def warm_full_story(
         self,

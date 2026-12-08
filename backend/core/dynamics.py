@@ -207,7 +207,7 @@ def compute_participation_budget(
         # Allow modest headroom above current cast for newly spawned users in this tick
         total = min(total, max(3, active_sim_count + 12))
 
-    wave_1_count = max(1, round(total * 0.40))
+    wave_1_count = max(1, round(total * 0.30))
     if wave_1_count <= 2:
         # ARCHITECTURE.md: skip wave_1a cleanly as a no-op when Wave 1 count <= 2
         wave_1a_count = 0
@@ -224,8 +224,15 @@ def compute_participation_budget(
     elif remainder == 2:
         wave_2a_count, wave_2b_count, wave_3_count = 1, 0, 1
     else:
-        wave_2a_count = max(1, round(remainder * 0.55))
-        wave_2b_count = max(0, round(remainder * 0.25))
+        wave_2a_count = max(1, round(total * 0.34))
+        wave_2b_count = max(0, round(total * 0.21))
+        if wave_2a_count + wave_2b_count > remainder - 1:
+            overflow = (wave_2a_count + wave_2b_count) - (remainder - 1)
+            trim_2b = min(wave_2b_count, overflow)
+            wave_2b_count -= trim_2b
+            overflow -= trim_2b
+            if overflow > 0:
+                wave_2a_count = max(1, wave_2a_count - overflow)
         wave_3_count = max(1, remainder - wave_2a_count - wave_2b_count)
 
     newcomer_share = round(_clamp(0.10 + 0.35 * vis, 0.10, 0.40), 3)

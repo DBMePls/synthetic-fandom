@@ -65,6 +65,7 @@ def test_participation_budget_sparse_obscure_skips_wave1a() -> None:
         niche_dyn, active_sim_count=16, chapter_num=1, rng=random.Random(3)
     )
     assert 16 <= budget_niche.total_participants <= 26
+    assert (budget_niche.wave_2a_count + budget_niche.wave_2b_count) > budget_niche.wave_1_count
 
     breakout_dyn = default_dynamics_for_scale("breakout")
     budget_brk = compute_participation_budget(

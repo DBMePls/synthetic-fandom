@@ -1057,6 +1057,9 @@ class SimulationEngine:
                         )
                         reg = compute_momentary_register(orig_author, cart, rng=self.rng)
                         own_intra = [n for n in tick_nodes if n.author_id == orig_author.id]
+                        w2b_type = sample_node_type_for_wave(
+                            orig_author, cart, "wave_2b", rng=self.rng
+                        )
                         w2b_prompts.append(
                             build_agent_prompt(
                                 db=self.db,
@@ -1064,7 +1067,7 @@ class SimulationEngine:
                                 user=orig_author,
                                 cartridge=cart,
                                 space=sp,
-                                node_type="reply",
+                                node_type=w2b_type,
                                 wave_stage="wave_2b",
                                 current_chapter_num=chapter_num,
                                 current_sim_day=tick.sim_day,
@@ -1074,7 +1077,8 @@ class SimulationEngine:
                                 register=reg,
                                 overused_openers=openers_w2,
                                 intra_tick_own_nodes=own_intra,
-                                target_node=reply_node,
+                                target_node=reply_node if w2b_type == "reply" else None,
+                                quoted_node=reply_node if w2b_type == "quote" else None,
                             )
                         )
 
@@ -1126,6 +1130,9 @@ class SimulationEngine:
                             )
                             reg = compute_momentary_register(u, cart, rng=self.rng)
                             own_intra = [n for n in tick_nodes if n.author_id == u.id]
+                            w2b_type = sample_node_type_for_wave(
+                                u, cart, "wave_2b", rng=self.rng
+                            )
                             w2b_prompts.append(
                                 build_agent_prompt(
                                     db=self.db,
@@ -1133,7 +1140,7 @@ class SimulationEngine:
                                     user=u,
                                     cartridge=cart,
                                     space=sp,
-                                    node_type="reply",
+                                    node_type=w2b_type,
                                     wave_stage="wave_2b",
                                     current_chapter_num=chapter_num,
                                     current_sim_day=tick.sim_day,
@@ -1143,7 +1150,8 @@ class SimulationEngine:
                                     register=reg,
                                     overused_openers=openers_w2,
                                     intra_tick_own_nodes=own_intra,
-                                    target_node=target,
+                                    target_node=target if w2b_type == "reply" else None,
+                                    quoted_node=target if w2b_type == "quote" else None,
                                 )
                             )
 
@@ -1166,6 +1174,10 @@ class SimulationEngine:
                         allow_detached_overflow=True,
                     )
                     self.db.commit_stage_nodes(tick.id, "wave_2b", w2b_nodes)
+
+                # Evict explicit story/checkpoint caches now (mod_action, wave_3, reputation & aftermath
+                # are story-detached) so cache billing stops early and TickMetadata records final evictions.
+                await session.evict_all()
 
                 # 8. Stage 'mod_action' (Phase 1 moderation no-op + Metric Pass 2 atomic commit)
                 if _should_run("mod_action"):
