@@ -575,3 +575,107 @@ def test_concurrency_semaphore_retries_malformed_json_and_tick_metadata() -> Non
         assert meta.token_usage["parse_error_skips"] == 1
 
     asyncio.run(_run())
+
+
+def test_gemini_thinking_budget_by_role_and_unsupported_fallback() -> None:
+    async def _run() -> None:
+        captured: list[Any] = []
+        fail_first_thinking = True
+
+        class _FakeModels:
+            async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+                nonlocal fail_first_thinking
+                captured.append(config)
+                if (
+                    model == "gemini-no-zero-think"
+                    and config.thinking_config is not None
+                    and fail_first_thinking
+                ):
+                    fail_first_thinking = False
+                    raise RuntimeError("400 INVALID_ARGUMENT: thinking_budget=0 is not supported")
+                return SimpleNamespace(
+                    text='{"summary": "ok", "score": 5}',
+                    usage_metadata=SimpleNamespace(
+                        prompt_token_count=10,
+                        cached_content_token_count=0,
+                        candidates_token_count=5,
+                    ),
+                    prompt_feedback=None,
+                    candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name="STOP"))],
+                )
+
+        fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+        adapter = GeminiProviderAdapter(api_key="k", client=fake_client)
+        router = LLMRouter(
+            LLMRouterConfig(
+                cache_story_model="gemini-3.8-flash",
+                discourse_model="gemini-3.5-flash-lite",
+                structured_json_model="gemini-3.8-flash",
+                gemini_discourse_thinking_budget=0,
+                gemini_structured_thinking_budget=None,
+                retry_base_delay_seconds=0.0,
+            ),
+            gemini_adapter=adapter,
+        )
+
+        # discourse role -> thinking_budget=0
+        r_disc = await router.generate_text("hi", role="discourse")
+        assert r_disc.ok is True
+        assert captured[0].thinking_config is not None
+        assert captured[0].thinking_config.thinking_budget == 0
+
+        # structured_json role -> None (model default)
+        r_struct = await router.generate_structured(
+            "hi", response_model=StrictSampleOutput, role="structured_json"
+        )
+        assert r_struct.ok is True
+        assert captured[1].thinking_config is None
+
+        # Unsupported model retries once without thinking_config and remembers for next call
+        r_fb1 = await router.generate_text(
+            "hi", role="discourse", model_override="gemini-no-zero-think"
+        )
+        assert r_fb1.ok is True
+        assert captured[2].thinking_config is not None
+        assert captured[3].thinking_config is None
+
+        r_fb2 = await router.generate_text(
+            "hi", role="discourse", model_override="gemini-no-zero-think"
+        )
+        assert r_fb2.ok is True
+        assert captured[4].thinking_config is None
+
+    asyncio.run(_run())
+
+
+def test_implicit_only_cache_create_failure_falls_back_to_verbatim_prefix() -> None:
+    async def _run() -> None:
+        class _ImplicitOnlyAdapter(FakeProviderAdapter):
+            async def create_cache(self, **kwargs: Any) -> tuple[str, int]:
+                raise RuntimeError("Explicit caching not supported; use implicit caching")
+
+        chapters = [_make_chapter(1, "Ch 1"), _make_chapter(2, "Ch 2")]
+        cfg = LLMRouterConfig(
+            cache_story_model="gemini-3.8-flash",
+            min_explicit_cache_tokens=500,
+            retry_base_delay_seconds=0.0,
+        )
+        router = LLMRouter(cfg, gemini_adapter=_ImplicitOnlyAdapter(token_count_override=5000))
+        tracker = router.create_usage_tracker()
+
+        async with router.cache_session(tracker) as session:
+            h_full = await session.warm_full_story(chapters)
+            assert h_full.mode == "verbatim_prefix"
+            assert h_full.cache_id is None
+
+            h_cp = await session.warm_checkpoint(
+                chapters, checkpoint_k=1, current_chapter_num=2, participating_behind_count=2
+            )
+            assert h_cp is not None
+            assert h_cp.mode == "verbatim_prefix"
+            assert h_cp.cache_id is None
+
+        assert tracker.prefix_fallbacks == 2
+        assert len(tracker.warnings) >= 2
+
+    asyncio.run(_run())

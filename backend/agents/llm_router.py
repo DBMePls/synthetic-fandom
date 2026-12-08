@@ -66,15 +66,17 @@ class LLMRouterConfig(BaseModel):
     gemini_api_key: str = ""
     openai_api_key: str = ""
     openai_base_url: str = ""
-    cache_story_model: str = "gemini-2.5-flash"
+    cache_story_model: str = "gemini-3.8-flash"
     discourse_model: str = ""
-    structured_json_model: str = "gemini-2.5-flash"
+    structured_json_model: str = "gemini-3.8-flash"
     max_cached_calls_per_tick: int = Field(default=40, ge=0)
     story_cache_ttl_minutes: int = Field(default=20, ge=1)
     min_explicit_cache_tokens: int = Field(default=4096, ge=1)
     cache_story_context_limit: int = Field(default=1_000_000, ge=1)
     context_warning_ratio: float = Field(default=0.80, gt=0.0, le=1.0)
     gemini_safety_threshold: str = "BLOCK_NONE"
+    gemini_discourse_thinking_budget: int | None = Field(default=0, ge=0)
+    gemini_structured_thinking_budget: int | None = Field(default=None, ge=0)
     max_concurrency: int = Field(default=8, ge=1)
     max_retries: int = Field(default=2, ge=0)
     retry_base_delay_seconds: float = Field(default=0.5, ge=0.0)
@@ -88,19 +90,27 @@ class LLMRouterConfig(BaseModel):
             raw = os.environ.get(name, "").strip()
             return int(raw) if raw else default
 
+        def _optional_int_env(name: str, default: int | None) -> int | None:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return default
+            if raw.lower() in ("none", "default", "auto"):
+                return None
+            return int(raw)
+
         return cls(
             gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
             openai_api_key=os.environ.get("OPENAI_API_KEY", "").strip(),
             openai_base_url=os.environ.get("OPENAI_BASE_URL", "").strip(),
             cache_story_model=os.environ.get(
-                "CACHE_STORY_MODEL", "gemini-2.5-flash"
+                "CACHE_STORY_MODEL", "gemini-3.8-flash"
             ).strip()
-            or "gemini-2.5-flash",
+            or "gemini-3.8-flash",
             discourse_model=os.environ.get("DISCOURSE_MODEL", "").strip(),
             structured_json_model=os.environ.get(
-                "STRUCTURED_JSON_MODEL", "gemini-2.5-flash"
+                "STRUCTURED_JSON_MODEL", "gemini-3.8-flash"
             ).strip()
-            or "gemini-2.5-flash",
+            or "gemini-3.8-flash",
             max_cached_calls_per_tick=_int_env("MAX_CACHED_CALLS_PER_TICK", 40),
             story_cache_ttl_minutes=_int_env("STORY_CACHE_TTL_MINUTES", 20),
             min_explicit_cache_tokens=_int_env("MIN_EXPLICIT_CACHE_TOKENS", 4096),
@@ -111,6 +121,12 @@ class LLMRouterConfig(BaseModel):
                 "GEMINI_SAFETY_THRESHOLD", "BLOCK_NONE"
             ).strip()
             or "BLOCK_NONE",
+            gemini_discourse_thinking_budget=_optional_int_env(
+                "GEMINI_DISCOURSE_THINKING_BUDGET", 0
+            ),
+            gemini_structured_thinking_budget=_optional_int_env(
+                "GEMINI_STRUCTURED_THINKING_BUDGET", None
+            ),
             max_concurrency=_int_env("LLM_MAX_CONCURRENCY", 8),
         )
 
@@ -361,6 +377,7 @@ class LLMProviderAdapter(Protocol):
         temperature: float,
         cache_handle: StoryCacheHandle | None,
         response_model: type[BaseModel] | None,
+        thinking_budget: int | None = None,
     ) -> ProviderResponse: ...
 
     async def create_cache(
@@ -388,6 +405,7 @@ class GeminiProviderAdapter:
         self._api_key = api_key
         self._safety_threshold = safety_threshold
         self._client = client
+        self._unsupported_thinking_models: set[tuple[str, int]] = set()
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -471,6 +489,7 @@ class GeminiProviderAdapter:
         temperature: float,
         cache_handle: StoryCacheHandle | None,
         response_model: type[BaseModel] | None,
+        thinking_budget: int | None = None,
     ) -> ProviderResponse:
         from google.genai import types
 
@@ -505,11 +524,36 @@ class GeminiProviderAdapter:
                 response_model.model_json_schema()
             )
 
-        resp = await client.aio.models.generate_content(
-            model=model,
-            contents=contents,
-            config=types.GenerateContentConfig(**config_kwargs),
+        use_thinking_budget = (
+            thinking_budget is not None
+            and (model, thinking_budget) not in self._unsupported_thinking_models
         )
+        if use_thinking_budget:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_budget=thinking_budget
+            )
+
+        try:
+            resp = await client.aio.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if use_thinking_budget and (
+                "thinking" in err_lower or "budget" in err_lower
+            ):
+                assert thinking_budget is not None
+                self._unsupported_thinking_models.add((model, thinking_budget))
+                config_kwargs.pop("thinking_config", None)
+                resp = await client.aio.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+            else:
+                raise
 
         usage = getattr(resp, "usage_metadata", None)
         prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
@@ -614,6 +658,7 @@ class OpenAICompatProviderAdapter:
         temperature: float,
         cache_handle: StoryCacheHandle | None,
         response_model: type[BaseModel] | None,
+        thinking_budget: int | None = None,
     ) -> ProviderResponse:
         client = self._get_client()
         messages: list[dict[str, str]] = []
@@ -1124,19 +1169,27 @@ class LLMRouter:
         )
         adapter = self._adapter_for(provider)
         used_cache = effective_handle is not None
+        thinking_budget = (
+            self.config.gemini_discourse_thinking_budget
+            if effective_role in ("cache_story", "discourse")
+            else self.config.gemini_structured_thinking_budget
+        )
 
         async with self._semaphore:
             last_error = ""
             for attempt in range(self.config.max_retries + 1):
                 try:
-                    resp = await adapter.generate(
-                        model=api_model,
-                        prompt=prompt,
-                        system_instruction=system_instruction,
-                        temperature=temperature,
-                        cache_handle=effective_handle,
-                        response_model=response_model,
-                    )
+                    gen_kwargs: dict[str, Any] = {
+                        "model": api_model,
+                        "prompt": prompt,
+                        "system_instruction": system_instruction,
+                        "temperature": temperature,
+                        "cache_handle": effective_handle,
+                        "response_model": response_model,
+                    }
+                    if isinstance(adapter, GeminiProviderAdapter):
+                        gen_kwargs["thinking_budget"] = thinking_budget
+                    resp = await adapter.generate(**gen_kwargs)
                 except Exception as exc:
                     last_error = str(exc)
                     if attempt < self.config.max_retries:
