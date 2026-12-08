@@ -971,8 +971,14 @@ class SimulationEngine:
                     )
                     w1a_authors = {n.author_id for n in w1a_existing}
                     openers_w1a = extract_overused_openers(w1a_existing)
+                    w1b_reader_pool = [
+                        u
+                        for u in active_sim_users
+                        if u.reading_state is not None
+                        and u.reading_state.status in ("caught_up", "behind")
+                    ]
                     w1b_users = self._sample_participants(
-                        active_sim_users,
+                        w1b_reader_pool if w1b_reader_pool else active_sim_users,
                         budget.wave_1b_count,
                         newcomer_share=budget.newcomer_share,
                         current_chapter_num=chapter_num,
@@ -1237,6 +1243,8 @@ class SimulationEngine:
 
                     w2b_prompts: list[BrokeredPrompt] = []
                     used_pairs: set[tuple[str, str]] = set()
+                    w2b_author_counts: Counter[str] = Counter()
+                    r2a_author_counts: Counter[str] = Counter()
                     r1_budget = (
                         max(1, round(budget.wave_2b_count * 0.60))
                         if budget.wave_2b_count >= 2
@@ -1261,11 +1269,14 @@ class SimulationEngine:
                             continue
                         if (orig_author.id, reply_node.id) in used_pairs:
                             continue
+                        if w2b_author_counts[orig_author.id] >= 2:
+                            continue
                         sp = spaces_by_id.get(reply_node.space_id)
                         if sp is None:
                             continue
                         cart = cartridges[reply_node.platform_id]
                         used_pairs.add((orig_author.id, reply_node.id))
+                        w2b_author_counts[orig_author.id] += 1
                         tf = root_friction.get(reply_node.root_id, 0.5)
                         access = resolve_story_access(
                             orig_author,
@@ -1344,6 +1355,8 @@ class SimulationEngine:
                             reverse=True,
                         )
                         for u in bystanders:
+                            if w2b_author_counts[u.id] >= 2:
+                                continue
                             eligible_targets = [
                                 cand
                                 for cand in sorted_bystander_targets
@@ -1364,6 +1377,7 @@ class SimulationEngine:
                                 continue
                             cart = cartridges[target.platform_id]
                             used_pairs.add((u.id, target.id))
+                            w2b_author_counts[u.id] += 1
                             tf = root_friction.get(target.root_id, 0.5)
                             access = resolve_story_access(
                                 u,
@@ -1476,6 +1490,8 @@ class SimulationEngine:
                                 or ret_author.id == r1_node.author_id
                                 or (ret_author.id, r1_node.id) in used_pairs
                                 or r1_node.space_id not in ret_author.active_spaces
+                                or r2a_author_counts[ret_author.id] >= 1
+                                or w2b_author_counts[ret_author.id] >= 2
                             ):
                                 continue
                             sp = spaces_by_id.get(r1_node.space_id)
@@ -1483,6 +1499,8 @@ class SimulationEngine:
                                 continue
                             cart = cartridges[r1_node.platform_id]
                             used_pairs.add((ret_author.id, r1_node.id))
+                            r2a_author_counts[ret_author.id] += 1
+                            w2b_author_counts[ret_author.id] += 1
                             tf = root_friction.get(r1_node.root_id, 0.5)
                             access = resolve_story_access(
                                 ret_author,
@@ -1538,6 +1556,8 @@ class SimulationEngine:
                                 current_chapter_num=chapter_num,
                             )
                             for u in r2_bystanders:
+                                if w2b_author_counts[u.id] >= 2:
+                                    continue
                                 eligible_r2 = [
                                     cand
                                     for cand in hot_r1
@@ -1553,6 +1573,7 @@ class SimulationEngine:
                                     continue
                                 cart = cartridges[target.platform_id]
                                 used_pairs.add((u.id, target.id))
+                                w2b_author_counts[u.id] += 1
                                 tf = root_friction.get(target.root_id, 0.5)
                                 access = resolve_story_access(
                                     u,

@@ -118,7 +118,7 @@ _FOCUS_MODE_DIRECTIONS: dict[str, str] = {
         "Focus posture: take a clear, unhedged personal stance (warm defense, sharp skepticism, or stubborn disagreement matching your temperament) without forced both-sides balance."
     ),
     "community_and_meme_play": (
-        "Focus posture: lean into shared community phrases, running jokes, or local space culture rather than restating plot beats."
+        "Focus posture: playfully riff on, twist, or subvert a running joke or local space norm in your own words (never just paste a catchphrase verbatim by itself)."
     ),
     "narrow_detail_fixation": (
         "Focus posture: fixate narrowly on one specific line, moment, or small detail rather than summarizing the whole release."
@@ -337,7 +337,7 @@ def roll_focus_mode(
     weights = [
         0.24 + 0.22 * (1.0 - effective_effort) + 0.08 * (1.0 - irony),  # personal_gut_reaction
         0.16 + 0.16 * stubbornness + 0.14 * friction,  # partial_stance
-        0.10 + (0.18 if has_active_memes else 0.0) + 0.12 * irony,  # community_and_meme_play
+        0.10 + (0.08 if has_active_memes else 0.0) + 0.12 * irony,  # community_and_meme_play
         0.18 + 0.14 * (1.0 - attention) + (0.06 if has_lenses else 0.0),  # narrow_detail_fixation
         0.12 + 0.28 * effective_effort * attention,  # theory_and_pattern
         0.10 + (0.10 if has_lenses else 0.0) + 0.06 * effective_effort,  # creative_riff
@@ -450,6 +450,7 @@ def build_zeitgeist_context(
     *,
     current_chapter_num: int,
     outsider_bleed_exposed: bool = False,
+    include_memes: bool = True,
 ) -> str:
     """Build zeitgeist & hydrated receipt prompt section respecting behind knowledge walls."""
     rs = user.reading_state
@@ -459,7 +460,18 @@ def build_zeitgeist_context(
         and rs.last_chapter_read < current_chapter_num
         and not outsider_bleed_exposed
     )
-    max_ch = rs.last_chapter_read if is_behind_walled else None
+    is_dropped_walled = (
+        rs is not None
+        and rs.status == "dropped_lurking"
+        and rs.last_chapter_read < current_chapter_num
+        and not outsider_bleed_exposed
+    )
+    is_osmosis = rs is not None and rs.status == "osmosis_only"
+    max_ch = (
+        rs.last_chapter_read
+        if (is_behind_walled or is_dropped_walled) and rs is not None
+        else None
+    )
 
     lines: list[str] = []
     if not is_behind_walled:
@@ -476,38 +488,40 @@ def build_zeitgeist_context(
         if zeitgeist.author_perception:
             lines.append(f"Author perception: {zeitgeist.author_perception}")
 
-    memes = [
-        m
-        for m in zeitgeist.active_memes_with_age
-        if max_ch is None or m.origin_chapter <= max_ch
-    ]
-    if memes:
-        lines.append(
-            "Recurring community phrases: "
-            + "; ".join(f'"{m.phrase}" (age {m.age_ticks})' for m in memes)
-        )
-
-    iconic = hydrate_receipts(db, project_id, zeitgeist.iconic_moments, max_chapter=max_ch)
-    if iconic:
-        lines.append(
-            "Notable past posts:\n"
-            + "\n".join(
-                f'  - @{item["author_handle"]} (Ch {item["chapter_num"]}): "{item["snippet"]}" [{item["note"]}]'
-                for item in iconic
+    if include_memes:
+        memes = [
+            m
+            for m in zeitgeist.active_memes_with_age
+            if max_ch is None or m.origin_chapter <= max_ch
+        ]
+        if memes:
+            lines.append(
+                "Recurring community phrases: "
+                + "; ".join(f'"{m.phrase}" (age {m.age_ticks})' for m in memes)
             )
-        )
 
-    predictions = hydrate_receipts(
-        db, project_id, zeitgeist.active_predictions, max_chapter=max_ch
-    )
-    if predictions:
-        lines.append(
-            "Active unresolved predictions/bets:\n"
-            + "\n".join(
-                f'  - @{item["author_handle"]} (Ch {item["chapter_num"]}): "{item["snippet"]}" [{item["note"]}]'
-                for item in predictions
+    if not is_osmosis:
+        iconic = hydrate_receipts(db, project_id, zeitgeist.iconic_moments, max_chapter=max_ch)
+        if iconic:
+            lines.append(
+                "Notable past posts:\n"
+                + "\n".join(
+                    f'  - @{item["author_handle"]} (Ch {item["chapter_num"]}): "{item["snippet"]}" [{item["note"]}]'
+                    for item in iconic
+                )
             )
+
+        predictions = hydrate_receipts(
+            db, project_id, zeitgeist.active_predictions, max_chapter=max_ch
         )
+        if predictions:
+            lines.append(
+                "Active unresolved predictions/bets:\n"
+                + "\n".join(
+                    f'  - @{item["author_handle"]} (Ch {item["chapter_num"]}): "{item["snippet"]}" [{item["note"]}]'
+                    for item in predictions
+                )
+            )
 
     if zeitgeist.known_figures:
         fig_bits = [
@@ -998,7 +1012,8 @@ def build_agent_prompt(
         "Strictly avoid pompous literary-criticism phrasing, thesaurus stacking, polished em-dash essay cadence, or formal academic transitions.",
         "Do not address every point in a post you reply to; casual indifference, selective fixation, and unpersuaded stubbornness are normal.",
         "Avoid formulaic conversational filler openers or tidy essay structures unless assigned the deep length band.",
-        "Anti-Template Rule: never use formulaic contrarian contrast openers (such as framing posts as 'everyone is focused on X, but the real issue is Y', 'it's not about X, it's about Y', or 'people are missing the real point'). Vary openings naturally across direct reactions, questions, humor, brief remarks, agreements, or disagreements.",
+        "Anti-Template Rule: never use formulaic contrarian contrast or scolding-the-crowd openers (such as 'everyone is focused on X, but the real issue is Y', 'it's not about X, it's about Y', 'people are missing the real point', 'watching everyone obsess/get hung up on X misses...', 'it is fascinating how fast everyone...', or 'reducing X to Y flattens...'). Avoid meta-critic buzzwords such as 'character work', 'dramatic irony', 'narrative shortcut', or 'thematic execution'. Vary openings naturally across direct reactions, questions, humor, brief remarks, agreements, or disagreements.",
+        "Never paste a community catchphrase verbatim as a standalone reply; only reference running jokes sparingly and naturally when they actually fit your point.",
         "Canon-Era Grounding Rule: stay strictly inside the story's own world and technology level—never invent anachronistic modern forensic, laboratory, or computing terminology that contradicts the story's setting.",
         f"Platform format constraints: {cartridge.format_constraints}",
         f"Platform social dynamics: {cartridge.culture_physics}",
@@ -1030,6 +1045,25 @@ def build_agent_prompt(
         f"Tenure: {tenure_note}",
         f"Current lenses: {', '.join(user.current_lenses) if user.current_lenses else 'casual browsing / none fixed'}",
     ]
+    if user.reading_state is not None and user.reading_state.status != "caught_up":
+        rs_prompt = user.reading_state
+        if rs_prompt.status == "osmosis_only":
+            prompt_parts.append(
+                "Reading status: osmosis-only bystander (you have NOT read the story directly; "
+                "you only know secondhand impressions from the feed or the post you are replying to—"
+                "never pretend to have read chapters or invent specific scene details)."
+            )
+        elif rs_prompt.status == "dropped_lurking":
+            prompt_parts.append(
+                f"Reading status: dropped after Chapter {rs_prompt.last_chapter_read} and now only lurking "
+                f"(you have NOT read chapters after Chapter {rs_prompt.last_chapter_read}; "
+                "only react to what you read earlier or what other commenters explicitly mention)."
+            )
+        elif rs_prompt.status == "behind":
+            prompt_parts.append(
+                f"Reading status: behind (you have only read up to Chapter {rs_prompt.last_chapter_read}; "
+                "do not claim knowledge of later chapters)."
+            )
     if user.personal_history:
         hist_items = user.personal_history[-2:] if is_reply_turn else user.personal_history
         prompt_parts.append(
@@ -1070,26 +1104,28 @@ def build_agent_prompt(
         reg_lines.append("Fragmented syntax and casual imperfection are natural here.")
     prompt_parts.append("\n".join(reg_lines))
 
-    # Filtered Zeitgeist + Eras: compact memes-only on peer replies; full context on standalone posts
+    # Filtered Zeitgeist + Eras: compact memes-only on peer replies (only in meme_play mode); full context on standalone posts
+    allow_memes = register.focus_mode == "community_and_meme_play"
     if is_reply_turn:
-        rs = user.reading_state
-        is_behind_walled = (
-            rs is not None
-            and rs.status == "behind"
-            and rs.last_chapter_read < current_chapter_num
-            and not outsider_bleed_exposed
-        )
-        max_ch = rs.last_chapter_read if is_behind_walled else None
-        compact_memes = [
-            m
-            for m in zeitgeist.active_memes_with_age
-            if max_ch is None or m.origin_chapter <= max_ch
-        ][:3]
-        if compact_memes:
-            prompt_parts.append(
-                "Recurring phrases: "
-                + "; ".join(f'"{m.phrase}"' for m in compact_memes)
+        if allow_memes:
+            rs = user.reading_state
+            is_behind_walled = (
+                rs is not None
+                and rs.status == "behind"
+                and rs.last_chapter_read < current_chapter_num
+                and not outsider_bleed_exposed
             )
+            max_ch = rs.last_chapter_read if is_behind_walled else None
+            compact_memes = [
+                m
+                for m in zeitgeist.active_memes_with_age
+                if max_ch is None or m.origin_chapter <= max_ch
+            ][:3]
+            if compact_memes:
+                prompt_parts.append(
+                    "Recurring phrases: "
+                    + "; ".join(f'"{m.phrase}"' for m in compact_memes)
+                )
     else:
         zg_text = build_zeitgeist_context(
             db,
@@ -1098,6 +1134,7 @@ def build_agent_prompt(
             zeitgeist,
             current_chapter_num=current_chapter_num,
             outsider_bleed_exposed=outsider_bleed_exposed,
+            include_memes=allow_memes,
         )
         if zg_text:
             prompt_parts.append(zg_text)
@@ -1166,6 +1203,19 @@ def build_agent_prompt(
             compact=is_reply_turn,
         )
         prompt_parts.append(thread_ctx)
+        is_official_target = (
+            (
+                author_roles_by_id is not None
+                and author_roles_by_id.get(target_node.author_id) == "human_author"
+            )
+            or target_node.node_type == "author_post"
+        )
+        if is_official_target:
+            prompt_parts.append(
+                "Note: this post is from the work's actual author speaking directly to readers. "
+                "React directly to what the author just said (excitement, questions, playful exasperation, "
+                "skepticism, etc. matching your temperament) rather than repeating an unrelated summary."
+            )
         prompt_parts.append(
             "Respond directly to what the target author just said (agree, push back, joke, or follow up). "
             "Do NOT repeat or parrot their opening phrase, do NOT shoehorn unrelated real-world job trivia, "
@@ -1185,9 +1235,16 @@ def build_agent_prompt(
             or quoted_node.node_type == "author_post"
         )
         author_label = " [OFFICIAL AUTHOR]" if is_official_quoted else ""
+        official_note = (
+            "\nNote: this post is from the work's actual author speaking directly to readers. "
+            "React directly to what the author just said (excitement, questions, playful exasperation, "
+            "skepticism, etc. matching your temperament) rather than repeating an unrelated summary."
+            if is_official_quoted
+            else ""
+        )
         prompt_parts.append(
             f'Quoted post{origin_note}{author_label} ({quoted_node.node_type}, status={quoted_node.status}): '
-            f'"{mask_node_body(quoted_node)}"\n'
+            f'"{mask_node_body(quoted_node)}"{official_note}\n'
             "React directly to this quoted post in your own voice."
         )
 

@@ -278,7 +278,7 @@ async def run_aftermath(
     aged_memes = age_active_memes(prior_zg.active_memes_with_age)
     meme_lines = [
         f'  - id={m.id} | phrase="{m.phrase}" | origin_chapter={m.origin_chapter} '
-        f'| age_ticks={m.age_ticks}{" [STALE/OVERSATURATED]" if m.age_ticks >= 4 else ""}'
+        f'| age_ticks={m.age_ticks}{" [STALE/OVERSATURATED]" if m.age_ticks >= 3 else ""}'
         for m in aged_memes
     ]
 
@@ -293,7 +293,8 @@ async def run_aftermath(
         "with a ~60-100 word local_culture_note describing that space's current vibe and norms.",
         f"For platform_splits: emit ONE entry for EVERY active platform ({', '.join(active_platforms)}) summarizing how its discourse differs.",
         "For active_memes_with_age: ONLY return retire_meme_ids (existing IDs to retire) and new_memes "
-        "(exact verbatim emergent nicknames/phrases quoted directly from the node snippets below; never paraphrase into dry sociological prose).",
+        "(exact verbatim emergent nicknames/phrases quoted directly from the node snippets below; never paraphrase into dry sociological prose). "
+        "Retire over-repeated or [STALE/OVERSATURATED] catchphrases promptly so community vocabulary evolves instead of freezing on a single phrase.",
         "For iconic_moments (max 8) and active_predictions (max 8): ONLY emit real node_ids from the digest below, "
         "and emit author_handle WITHOUT a leading '@' symbol.",
     ]

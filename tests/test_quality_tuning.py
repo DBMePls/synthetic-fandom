@@ -427,3 +427,166 @@ def test_bench_aliveness_live_cheap_token_cost_and_judge_fields(capsys: Any) -> 
     assert "Total Run Cost: $" in out
     assert "$0.00000 USD" not in out
     assert "Overall Live Verdict: [PASS]" in out
+
+
+def test_meme_gating_reading_status_and_author_reaction_prompts(tmp_path: Path) -> None:
+    from backend.agents.broker import MomentaryRegister, build_zeitgeist_context
+
+    db = Database(tmp_path / "audit_fixes.db")
+    db.init_schema()
+    proj = db.create_project("Audit Story", "original", "niche")
+    pw_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "pwitter")
+    cart = get_registry().get("pwitter")
+
+    u_cu = _make_user(proj.id, "ucu", "caught_fan", reading_status="caught_up", last_chapter_read=3, active_spaces=[pw_space.space_id])
+    u_os = _make_user(proj.id, "uos", "osmosis_fan", reading_status="osmosis_only", last_chapter_read=0, active_spaces=[pw_space.space_id])
+    u_dr = _make_user(proj.id, "udr", "dropped_fan", reading_status="dropped_lurking", last_chapter_read=1, active_spaces=[pw_space.space_id])
+    author = db.get_human_author(proj.id)
+    burner = db.create_burner_account(proj.id, handle="secret_burner", display_name="Secret")
+    db.insert_users([u_cu, u_os, u_dr])
+
+    tick = db.create_tick(proj.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=3)
+    ch1_node = ContentNode(
+        id="n_ch1", project_id=proj.id, platform_id="pwitter", space_id=pw_space.space_id,
+        parent_id=None, root_id="n_ch1", node_type="post", author_id="ucu", tick_id=tick.id,
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(body="Chapter 1 receipt text", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=5), status="active",
+    )
+    ch3_node = ContentNode(
+        id="n_ch3", project_id=proj.id, platform_id="pwitter", space_id=pw_space.space_id,
+        parent_id=None, root_id="n_ch3", node_type="post", author_id="ucu", tick_id=tick.id,
+        stage="wave_1b", sim_day=2, sim_timestamp="Day 0002 10:00",
+        payload=ContentNodePayload(body="Chapter 3 spoiler receipt", tags=["ch3"]),
+        metrics=ContentNodeMetrics(likes=5), status="active",
+    )
+    author_node = ContentNode(
+        id="n_auth", project_id=proj.id, platform_id="pwitter", space_id=pw_space.space_id,
+        parent_id=None, root_id="n_auth", node_type="author_post", author_id=author.id, tick_id=tick.id,
+        stage="human_post", sim_day=2, sim_timestamp="Day 0002 11:00",
+        payload=ContentNodePayload(body="Thanks for reading Chapter 3!", tags=["author"]),
+        metrics=ContentNodeMetrics(likes=20), status="active",
+    )
+    burner_node = ContentNode(
+        id="n_burn", project_id=proj.id, platform_id="pwitter", space_id=pw_space.space_id,
+        parent_id=None, root_id="n_burn", node_type="post", author_id=burner.id, tick_id=tick.id,
+        stage="human_post", sim_day=2, sim_timestamp="Day 0002 11:05",
+        payload=ContentNodePayload(body="Just a normal peer take.", tags=["peer"]),
+        metrics=ContentNodeMetrics(likes=3), status="active",
+    )
+    db.insert_content_nodes([ch1_node, ch3_node, author_node, burner_node])
+
+    zg = ZeitgeistState(
+        dominant_vibe="Lively",
+        active_memes_with_age=[MemeEntry(id="m1", phrase="overused catchphrase", origin_chapter=1, age_ticks=1)],
+        iconic_moments=[
+            ReceiptRef(node_id="n_ch1", author_handle="caught_fan", chapter_num=1, note="ch1"),
+            ReceiptRef(node_id="n_ch3", author_handle="caught_fan", chapter_num=3, note="ch3"),
+        ],
+    )
+    access = resolve_story_access(
+        u_cu, current_chapter_num=3, wave_stage="wave_2a", full_story_cache=None,
+        checkpoint_cache=None, checkpoint_k=None, latest_chapter=None, project=proj, force_detached=True,
+    )
+    reg_gut = MomentaryRegister(0.5, 0.5, "baseline", "brief", "personal_gut_reaction", 0.85)
+    reg_meme = MomentaryRegister(0.5, 0.5, "baseline", "brief", "community_and_meme_play", 0.85)
+
+    # 1. Meme gating on replies and standalone posts
+    p_reply_gut = build_agent_prompt(
+        db=db, project=proj, user=u_cu, cartridge=cart, space=pw_space, node_type="reply",
+        wave_stage="wave_2a", current_chapter_num=3, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=zg, story_access=access, register=reg_gut, target_node=ch3_node,
+    )
+    p_reply_meme = build_agent_prompt(
+        db=db, project=proj, user=u_cu, cartridge=cart, space=pw_space, node_type="reply",
+        wave_stage="wave_2a", current_chapter_num=3, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=zg, story_access=access, register=reg_meme, target_node=ch3_node,
+    )
+    assert "overused catchphrase" not in p_reply_gut.prompt
+    assert "overused catchphrase" in p_reply_meme.prompt
+
+    # 2. Reading status boundaries + zeitgeist receipt filtering
+    p_os = build_agent_prompt(
+        db=db, project=proj, user=u_os, cartridge=cart, space=pw_space, node_type="reply",
+        wave_stage="wave_2a", current_chapter_num=3, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=zg, story_access=access, register=reg_gut, target_node=ch3_node,
+    )
+    p_dr = build_agent_prompt(
+        db=db, project=proj, user=u_dr, cartridge=cart, space=pw_space, node_type="reply",
+        wave_stage="wave_2a", current_chapter_num=3, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=zg, story_access=access, register=reg_gut, target_node=ch3_node,
+    )
+    assert "osmosis-only bystander" in p_os.prompt
+    assert "dropped after Chapter 1" in p_dr.prompt
+
+    zg_os = build_zeitgeist_context(db, proj.id, u_os, zg, current_chapter_num=3)
+    zg_dr = build_zeitgeist_context(db, proj.id, u_dr, zg, current_chapter_num=3)
+    assert "Chapter 1 receipt text" not in zg_os
+    assert "Chapter 3 spoiler receipt" not in zg_os
+    assert "Chapter 1 receipt text" in zg_dr
+    assert "Chapter 3 spoiler receipt" not in zg_dr
+
+    # 3. Official author reaction note vs strict burner isolation
+    roles = {author.id: "human_author", burner.id: "human_burner", u_cu.id: "sim"}
+    p_auth = build_agent_prompt(
+        db=db, project=proj, user=u_cu, cartridge=cart, space=pw_space, node_type="quote",
+        wave_stage="reactive_wave", current_chapter_num=3, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=zg, story_access=access, register=reg_gut, quoted_node=author_node,
+        author_roles_by_id=roles,
+    )
+    p_burn = build_agent_prompt(
+        db=db, project=proj, user=u_cu, cartridge=cart, space=pw_space, node_type="quote",
+        wave_stage="reactive_wave", current_chapter_num=3, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=zg, story_access=access, register=reg_gut, quoted_node=burner_node,
+        author_roles_by_id=roles,
+    )
+    assert "actual author speaking directly to readers" in p_auth.prompt
+    assert "actual author speaking directly to readers" not in p_burn.prompt
+
+
+def test_wave1b_excludes_osmosis_and_wave2b_caps_per_author(tmp_path: Path) -> None:
+    from collections import Counter
+
+    db = Database(tmp_path / "wave_caps.db")
+    db.init_schema()
+    proj = db.create_project("Cap Story", "original", "niche")
+    pw_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "pwitter")
+    vd_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "veddit")
+
+    # Seed caught_up + osmosis_only users
+    users = [
+        _make_user(
+            proj.id, f"cu_{i}", f"reader_{i}", reading_status="caught_up", last_chapter_read=1,
+            active_spaces=[pw_space.space_id, vd_space.space_id],
+        )
+        for i in range(6)
+    ] + [
+        _make_user(
+            proj.id, f"os_{i}", f"bystander_{i}", reading_status="osmosis_only", last_chapter_read=0,
+            active_spaces=[pw_space.space_id, vd_space.space_id],
+        )
+        for i in range(4)
+    ]
+    db.insert_users(users)
+    osmosis_ids = {f"os_{i}" for i in range(4)}
+
+    router = LLMRouter(
+        LLMRouterConfig(min_explicit_cache_tokens=50000),
+        gemini_adapter=_FullEngineMockAdapter(),
+    )
+    engine = SimulationEngine(db, router, rng=random.Random(42))
+    tick = asyncio.run(
+        engine.run_chapter_drop(proj.id, title="Chapter 1", raw_text="A crisp opening scene.")
+    )
+    nodes = db.list_content_nodes(proj.id, tick_id=tick.id)
+    users_after = {u.id: u for u in db.list_sim_users(proj.id)}
+    w1b_authors = {n.author_id for n in nodes if n.stage == "wave_1b"}
+    assert w1b_authors
+    assert all(
+        users_after[uid].reading_state is not None
+        and users_after[uid].reading_state.status in ("caught_up", "behind")
+        for uid in w1b_authors
+    )
+
+    w2b_counts = Counter(n.author_id for n in nodes if n.stage == "wave_2b")
+    assert all(cnt <= 2 for cnt in w2b_counts.values())

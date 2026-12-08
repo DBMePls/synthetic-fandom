@@ -71,7 +71,7 @@ class LLMRouterConfig(BaseModel):
     structured_json_model: str = "gemini-3.8-flash"
     max_cached_calls_per_tick: int = Field(default=40, ge=0)
     story_cache_ttl_minutes: int = Field(default=20, ge=1)
-    min_explicit_cache_tokens: int = Field(default=4096, ge=1)
+    min_explicit_cache_tokens: int = Field(default=2048, ge=1)
     cache_story_context_limit: int = Field(default=1_000_000, ge=1)
     context_warning_ratio: float = Field(default=0.80, gt=0.0, le=1.0)
     gemini_safety_threshold: str = "BLOCK_NONE"
@@ -113,7 +113,7 @@ class LLMRouterConfig(BaseModel):
             or "gemini-3.8-flash",
             max_cached_calls_per_tick=_int_env("MAX_CACHED_CALLS_PER_TICK", 40),
             story_cache_ttl_minutes=_int_env("STORY_CACHE_TTL_MINUTES", 20),
-            min_explicit_cache_tokens=_int_env("MIN_EXPLICIT_CACHE_TOKENS", 4096),
+            min_explicit_cache_tokens=_int_env("MIN_EXPLICIT_CACHE_TOKENS", 2048),
             cache_story_context_limit=_int_env(
                 "CACHE_STORY_CONTEXT_LIMIT", 1_000_000
             ),
