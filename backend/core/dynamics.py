@@ -79,16 +79,25 @@ def update_project_dynamics(
     scale_preset: ScalePreset,
     chapter_num: int,
     days_since_last_chapter: int,
+    unaccounted_gap_days: int | None = None,
     rng: random.Random | None = None,
 ) -> DynamicsUpdateResult:
     """Update soft momentum dynamics, roll optional Catalysts, and compute ChapterMetrics."""
     gen = rng if rng is not None else random
     discovery_prior = _SCALE_DISCOVERY_PRIOR[scale_preset]
 
-    # Hiatus decay on visibility for gaps > 7 days
+    # Hiatus decay on visibility ONLY for gap days not already decayed by time_skip ticks
     vis = dynamics.visibility
-    if days_since_last_chapter > 7:
-        vis *= math.exp(-0.012 * (days_since_last_chapter - 7))
+    decay_gap = (
+        days_since_last_chapter
+        if unaccounted_gap_days is None
+        else max(0, unaccounted_gap_days)
+    )
+    if decay_gap > 7:
+        vis *= math.exp(-0.012 * (decay_gap - 7))
+    elif chapter_num >= 2 and days_since_last_chapter >= 14:
+        # Returning after a time_skip hiatus triggers a gentle comeback rebound
+        vis = _clamp(vis + gen.uniform(0.03, 0.06), 0.02, 0.98)
 
     # Soft momentum growth (no artificial ceiling)
     momentum_delta = (
@@ -523,12 +532,15 @@ def compute_thread_friction(
     author_frictions: Mapping[str, float],
     *,
     relationships: Sequence[UserRelationship] = (),
+    project_volatility: float = 0.0,
 ) -> float:
     """Compute deterministic thread friction in [0.0, 1.0] from agent friction, rivalry & intensity."""
     if not thread_nodes:
         return 0.0
     frictions = [author_frictions.get(n.author_id, 0.5) for n in thread_nodes]
     mean_friction = sum(frictions) / len(frictions)
+    sorted_f = sorted(frictions, reverse=True)
+    peak2_friction = sum(sorted_f[:2]) / min(2, len(sorted_f))
 
     # Negative directed relationship affinity between distinct thread participants
     participants = {n.author_id for n in thread_nodes}
@@ -552,9 +564,16 @@ def compute_thread_friction(
     ratio_intensity = min(1.0, (reply_count + quote_count) / max(4.0, root_likes * 0.5))
     volume_intensity = min(1.0, (reply_count + quote_count) / 8.0)
     intensity = max(volume_intensity, ratio_intensity * 0.85)
+    vol_boost = 0.16 * max(0.0, project_volatility - 0.35) / 0.65
 
     return round(
-        _clamp(0.45 * mean_friction + 0.25 * rivalry_score + 0.30 * intensity),
+        _clamp(
+            0.20 * mean_friction
+            + 0.25 * peak2_friction
+            + 0.25 * rivalry_score
+            + 0.30 * intensity
+            + vol_boost
+        ),
         4,
     )
 
@@ -664,7 +683,10 @@ def compute_pass2_metrics(
 
     thread_friction_by_root = {
         rid: compute_thread_friction(
-            group, author_frictions, relationships=relationships
+            group,
+            author_frictions,
+            relationships=relationships,
+            project_volatility=dynamics.volatility,
         )
         for rid, group in thread_groups.items()
     }
@@ -944,6 +966,7 @@ def evaluate_moderation_candidates(
     cartridges: Mapping[str, PlatformCartridge],
     author_frictions: Mapping[str, float],
     relationships: Sequence[UserRelationship] = (),
+    project_volatility: float = 0.0,
 ) -> list[ModTriggerCandidate]:
     """Identify active threads on moderation-capable platforms that exceed mod_trigger_threshold."""
     thread_groups: dict[str, list[ContentNode]] = defaultdict(list)
@@ -969,7 +992,10 @@ def evaluate_moderation_candidates(
             continue
 
         friction = compute_thread_friction(
-            group, author_frictions, relationships=relationships
+            group,
+            author_frictions,
+            relationships=relationships,
+            project_volatility=project_volatility,
         )
         if friction < min_friction:
             continue
@@ -1013,6 +1039,46 @@ def evaluate_moderation_candidates(
 
 
 @dataclass
+class TimeSkipBudget:
+    total_nodes: int
+    round_1_count: int
+    round_2_count: int
+
+
+def compute_time_skip_budget(
+    dynamics: ProjectDynamics,
+    *,
+    delta_days: int,
+    active_sim_count: int,
+    catalysts: Sequence[str] = (),
+    max_cached_calls: int = 40,
+    rng: random.Random | None = None,
+) -> TimeSkipBudget:
+    """Scale time_skip node count smoothly with visibility, delta_days, and soft stochastic variance."""
+    gen = rng if rng is not None else random
+    days = max(1, delta_days)
+    t = math.log1p(days)
+    vis = _clamp(dynamics.visibility, 0.02, 0.98)
+    base = 1.2 + 4.8 * t + vis * (2.0 + 2.6 * t)
+    raw = base * gen.uniform(0.75, 1.30) + (2.0 if catalysts else 0.0)
+    cache_safe_cap = min(28, max(6, max_cached_calls - 6))
+    cast_cap = max(2, active_sim_count * 2) if active_sim_count > 0 else 2
+    total = max(2, min(cache_safe_cap, cast_cap, int(round(raw))))
+
+    if active_sim_count < 2:
+        round_1_count = total
+        round_2_count = 0
+    else:
+        round_1_count = max(1, int(round(total * 0.48)))
+        round_2_count = max(0, total - round_1_count)
+    return TimeSkipBudget(
+        total_nodes=round_1_count + round_2_count,
+        round_1_count=round_1_count,
+        round_2_count=round_2_count,
+    )
+
+
+@dataclass
 class TimeSkipDecayResult:
     dynamics: ProjectDynamics
     catalysts: list[str]
@@ -1035,8 +1101,20 @@ def compute_time_skip_decay(
     gen = rng if rng is not None else random
     days = max(1, delta_days)
 
-    vis = _clamp(dynamics.visibility * math.exp(-0.015 * days), 0.02, 0.98)
-    vol = _clamp(dynamics.volatility * math.exp(-0.03 * days), 0.05, 0.98)
+    vis_floor = min(
+        dynamics.visibility,
+        _clamp(0.03 + 0.14 * (dynamics.stickiness**1.5), 0.03, 0.25),
+    )
+    vis_decay = math.exp(-0.018 * (days**0.85))
+    vis = _clamp(
+        vis_floor + (dynamics.visibility - vis_floor) * vis_decay, 0.02, 0.98
+    )
+
+    vol_floor = min(dynamics.volatility, 0.12)
+    vol_decay = math.exp(-0.028 * (days**0.85))
+    vol = _clamp(
+        vol_floor + (dynamics.volatility - vol_floor) * vol_decay, 0.05, 0.98
+    )
     stickiness = dynamics.stickiness
     if days_since_last_chapter >= 14:
         stickiness = _clamp(

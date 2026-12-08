@@ -449,3 +449,108 @@ def test_human_intervention_coalescing_safeguards_and_api_settings(tmp_path: Pat
     )
     assert ts_resp.status_code == 200
     assert ts_resp.json()["project"]["sim_day"] == day_before + 7
+
+
+def test_time_skip_soft_decay_floor_and_budget_scaling() -> None:
+    from backend.core.dynamics import compute_time_skip_budget
+    from backend.core.models import ProjectDynamics
+
+    dyn = ProjectDynamics(
+        visibility=0.32, stickiness=0.65, volatility=0.50, mood_inertia=0.50, active_reader_est=800
+    )
+    # Soft visibility floor derived purely from stickiness (0.03 + 0.14 * 0.65^1.5 ~= 0.103)
+    res_30 = compute_time_skip_decay(
+        dyn, [], delta_days=30, current_chapter_num=3, days_since_last_chapter=30,
+        rng=random.Random(1),
+    )
+    res_90 = compute_time_skip_decay(
+        dyn, [], delta_days=90, current_chapter_num=3, days_since_last_chapter=90,
+        rng=random.Random(1),
+    )
+    assert res_30.dynamics.visibility >= 0.10
+    assert res_90.dynamics.visibility >= 0.10
+
+    # Budget scales cleanly with delta_days, varies organically across seeds, and stays under cap
+    b_1d = compute_time_skip_budget(
+        dyn, delta_days=1, active_sim_count=20, max_cached_calls=40, rng=random.Random(7)
+    )
+    b_7d = compute_time_skip_budget(
+        dyn, delta_days=7, active_sim_count=20, max_cached_calls=40, rng=random.Random(7)
+    )
+    b_30d = compute_time_skip_budget(
+        dyn, delta_days=30, active_sim_count=20, max_cached_calls=40, rng=random.Random(7)
+    )
+    assert 3 <= b_1d.total_nodes <= 8
+    assert 10 <= b_7d.total_nodes <= 20
+    assert 15 <= b_30d.total_nodes <= 28
+    assert b_1d.total_nodes < b_7d.total_nodes < b_30d.total_nodes
+    assert b_30d.total_nodes <= 34
+    assert b_30d.round_1_count >= 1 and b_30d.round_2_count >= 1
+
+    samples_30d = {
+        compute_time_skip_budget(
+            dyn, delta_days=30, active_sim_count=20, max_cached_calls=40, rng=random.Random(seed)
+        ).total_nodes
+        for seed in range(20)
+    }
+    assert len(samples_30d) >= 3
+
+
+def test_time_skip_multiday_spread_and_two_round_hiatus_replies(tmp_path: Path) -> None:
+    db = Database(tmp_path / "ts_spread.db")
+    db.init_schema()
+    proj = db.create_project("Long Hiatus Serial", "original", "niche")
+    spaces = db.list_spaces(proj.id)
+    space_ids = [s.space_id for s in spaces]
+
+    db.insert_chapter(proj.id, 1, "Ch 1", "Opening prose. " * 200, published_sim_day=1)
+    db.update_project_chapter_state(proj.id, sim_day=1, last_chapter_num=1, last_chapter_sim_day=1)
+
+    users = [
+        _make_sim_user(
+            proj.id, f"u{i}", f"reader_{i}", reputation=4.0 + i * 0.2,
+            reading_status="caught_up", last_chapter_read=1, active_spaces=space_ids,
+        )
+        for i in range(16)
+    ]
+    db.insert_users(users)
+
+    router = LLMRouter(
+        LLMRouterConfig(min_explicit_cache_tokens=50000, retry_base_delay_seconds=0.0),
+        gemini_adapter=_FullEngineMockAdapter(),
+    )
+    engine = SimulationEngine(db, router, rng=random.Random(101))
+
+    t_1d = asyncio.run(engine.run_time_skip(proj.id, delta_days=1))
+    nodes_1d = db.list_content_nodes(proj.id, tick_id=t_1d.id)
+
+    t_30d = asyncio.run(engine.run_time_skip(proj.id, delta_days=30))
+    nodes_30d = db.list_content_nodes(proj.id, tick_id=t_30d.id)
+
+    # +30d produces substantially more nodes than +1d
+    assert len(nodes_30d) > len(nodes_1d) * 2
+    assert all(n.stage == "time_skip_wave" for n in nodes_30d)
+
+    # Multi-day spread strictly within [start_sim_day + 1, tick.sim_day]
+    days_30d = {n.sim_day for n in nodes_30d}
+    assert len(days_30d) >= 3
+    assert all(t_30d.start_sim_day + 1 <= n.sim_day <= t_30d.sim_day for n in nodes_30d)
+
+    # Strictly unique timestamps across the entire time_skip_wave
+    timestamps_30d = [n.sim_timestamp for n in nodes_30d]
+    assert len(timestamps_30d) == len(set(timestamps_30d))
+
+    # Round 2 replies/quotes exist targeting Round 1 hiatus roots, strictly after parent
+    by_id = {n.id: n for n in nodes_30d}
+    in_tick_interactions = []
+    for n in nodes_30d:
+        target_id = n.parent_id if n.parent_id in by_id else (
+            n.payload.quoted_node_id if n.payload.quoted_node_id in by_id else None
+        )
+        if target_id is not None:
+            target = by_id[target_id]
+            in_tick_interactions.append((n, target))
+            assert n.author_id != target.author_id
+            assert (n.sim_day, n.sim_timestamp) > (target.sim_day, target.sim_timestamp)
+
+    assert len(in_tick_interactions) >= 4

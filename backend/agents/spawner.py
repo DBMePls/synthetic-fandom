@@ -104,7 +104,17 @@ async def spawn_user_cohort(
     signal_count = max(0, count - wildcard_count)
 
     used_handles = {u.handle.lower() for u in existing_users}
-    sample_handles = sorted(used_handles)[:25]
+    sorted_handles = sorted(used_handles)
+    if len(sorted_handles) <= 60:
+        sample_handles = sorted_handles
+    else:
+        sample_handles = sorted(gen.sample(sorted_handles, k=60))
+    prefix_counts: dict[str, int] = {}
+    for h in used_handles:
+        root = re.split(r"[_0-9]+", h)[0]
+        if len(root) >= 3:
+            prefix_counts[root] = prefix_counts.get(root, 0) + 1
+    overused_roots = sorted(k for k, cnt in prefix_counts.items() if cnt >= 2)[:15]
     sample_styles = [
         u.style_fingerprint
         for u in existing_users
@@ -142,6 +152,10 @@ async def spawn_user_cohort(
     )
     if sample_handles:
         parts.append(f"Existing handles to avoid resembling: {', '.join(sample_handles)}")
+    if overused_roots:
+        parts.append(
+            f"Overused handle name roots to avoid repeating: {', '.join(overused_roots)}"
+        )
     if sample_styles:
         parts.append(
             "Sample existing style_fingerprints (explore unoccupied mechanical styles):\n"

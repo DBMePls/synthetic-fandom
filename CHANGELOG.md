@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Scaled `time_skip` ("Pass Time") activity budgets with both visibility and hiatus length (`+1d`, `+1w`, `+1m`) and added a soft long-tail decay floor so extended hiatuses cool down naturally without flatlining.
+- Spread `time_skip_wave` posts across multiple days with front-loaded timestamps and added a second atomic reply/quote round so hiatus posts get real peer banter strictly after their parent timestamps.
+- Fixed post-hiatus visibility double-decay on comeback chapters, preserved long-arc `active_predictions` and `iconic_moments` across chapters with explicit resolution, capped emergent memes to concise phrases (<= 7 words / 55 chars), and improved high-volatility thread friction and peer rivalry detection.
+- Expanded spawner handle diversity window (up to 60 handles + overused root avoidance) and added optional inline `media_desc` attachments on regular posts/replies with cleaner hashtag and flair rendering on Pwitter and Veddit.
+
 ## [v1.0.0]
 
 Initial standalone release of Synthetic Fandom.

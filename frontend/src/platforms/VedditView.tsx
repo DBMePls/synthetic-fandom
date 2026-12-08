@@ -349,6 +349,18 @@ function CommentBranch({
               {node.payload.body}
             </div>
 
+            {node.payload.media_desc && (
+              <div className="mt-1.5 overflow-hidden rounded-lg border border-[#343536] bg-[#131F23]/90 px-3 py-2">
+                <div className="mb-0.5 flex items-center gap-1.5 text-[11px] font-medium text-[#818384]">
+                  <Image className="h-3.5 w-3.5" />
+                  <span>{node.node_type === "fanwork" ? "Fanwork Attachment" : "Attached Media"}</span>
+                </div>
+                <p className="text-xs leading-relaxed text-[#C2C8CB]">
+                  {node.payload.media_desc}
+                </p>
+              </div>
+            )}
+
             <div className="mt-1.5 flex items-center gap-2 text-[12px] text-[#818384]">
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -1490,7 +1502,7 @@ export function VedditView({
                               {thread.payload.title}
                             </h2>
                           )}
-                          {thread.payload.tags.map((tag) => (
+                          {thread.payload.tags.slice(0, 1).map((tag) => (
                             <button
                               key={tag}
                               type="button"
@@ -1517,17 +1529,28 @@ export function VedditView({
                           {thread.payload.body}
                         </p>
 
-                        {thread.node_type === "fanwork" && thread.payload.media_desc && (
-                          <div className="mt-2.5 overflow-hidden rounded-lg border border-[#343536] bg-[#131F23]">
-                            <div className="flex items-center gap-2 bg-gradient-to-r from-[#FF4500]/20 via-fuchsia-600/15 to-transparent px-3 py-1.5 text-xs font-semibold text-fuchsia-200">
-                              <Image className="h-3.5 w-3.5 text-fuchsia-300" />
-                              Fanwork Submission
+                        {thread.payload.media_desc &&
+                          (thread.node_type === "fanwork" ? (
+                            <div className="mt-2.5 overflow-hidden rounded-lg border border-[#343536] bg-[#131F23]">
+                              <div className="flex items-center gap-2 bg-gradient-to-r from-[#FF4500]/20 via-fuchsia-600/15 to-transparent px-3 py-1.5 text-xs font-semibold text-fuchsia-200">
+                                <Image className="h-3.5 w-3.5 text-fuchsia-300" />
+                                Fanwork Submission
+                              </div>
+                              <p className="px-3 py-2 text-xs leading-relaxed text-[#D7DADC]">
+                                {thread.payload.media_desc}
+                              </p>
                             </div>
-                            <p className="px-3 py-2 text-xs leading-relaxed text-[#D7DADC]">
-                              {thread.payload.media_desc}
-                            </p>
-                          </div>
-                        )}
+                          ) : (
+                            <div className="mt-2 overflow-hidden rounded-lg border border-[#343536] bg-[#131F23]/90 px-3 py-2">
+                              <div className="mb-0.5 flex items-center gap-1.5 text-[11px] font-medium text-[#818384]">
+                                <Image className="h-3.5 w-3.5" />
+                                <span>Attached Media</span>
+                              </div>
+                              <p className="text-xs leading-relaxed text-[#C2C8CB]">
+                                {thread.payload.media_desc}
+                              </p>
+                            </div>
+                          ))}
 
                         {thread.quoted_node && (
                           <div
@@ -1712,7 +1735,7 @@ export function VedditView({
                             {activeThread.payload.title}
                           </h1>
                         )}
-                        {activeThread.payload.tags.map((tag) => (
+                        {activeThread.payload.tags.slice(0, 1).map((tag) => (
                           <button
                             key={tag}
                             type="button"
@@ -1739,8 +1762,8 @@ export function VedditView({
                         {activeThread.payload.body}
                       </p>
 
-                      {activeThread.node_type === "fanwork" &&
-                        activeThread.payload.media_desc && (
+                      {activeThread.payload.media_desc &&
+                        (activeThread.node_type === "fanwork" ? (
                           <div className="mt-3 overflow-hidden rounded-lg border border-[#343536] bg-[#131F23]">
                             <div className="flex items-center gap-2 bg-gradient-to-r from-[#FF4500]/20 via-fuchsia-600/15 to-transparent px-3 py-1.5 text-xs font-semibold text-fuchsia-200">
                               <Image className="h-3.5 w-3.5 text-fuchsia-300" />
@@ -1750,7 +1773,17 @@ export function VedditView({
                               {activeThread.payload.media_desc}
                             </p>
                           </div>
-                        )}
+                        ) : (
+                          <div className="mt-3 overflow-hidden rounded-lg border border-[#343536] bg-[#131F23]/90 px-3 py-2">
+                            <div className="mb-0.5 flex items-center gap-1.5 text-[11px] font-medium text-[#818384]">
+                              <Image className="h-3.5 w-3.5" />
+                              <span>Attached Media</span>
+                            </div>
+                            <p className="text-xs leading-relaxed text-[#C2C8CB]">
+                              {activeThread.payload.media_desc}
+                            </p>
+                          </div>
+                        ))}
 
                       {activeThread.quoted_node && (
                         <div

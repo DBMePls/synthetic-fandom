@@ -1018,9 +1018,12 @@ def build_agent_prompt(
         f"Platform format constraints: {cartridge.format_constraints}",
         f"Platform social dynamics: {cartridge.culture_physics}",
     ]
-    is_reply_turn = wave_stage in ("wave_2a", "wave_2b", "reactive_wave") and (
-        target_node is not None or quoted_node is not None
-    )
+    is_reply_turn = wave_stage in (
+        "wave_2a",
+        "wave_2b",
+        "reactive_wave",
+        "time_skip_wave",
+    ) and (target_node is not None or quoted_node is not None)
 
     if space.local_culture_note.strip():
         culture_note = (
@@ -1253,7 +1256,11 @@ def build_agent_prompt(
         " Because this is a fanwork post, you MUST populate `media_desc` with a concise, "
         "concrete 1-2 sentence description of the derivative visual or creative artifact grounded in the story."
         if node_type == "fanwork"
-        else ""
+        else (
+            " Leave `media_desc` null on most posts (~80-85% of the time); only populate `media_desc` "
+            "(~15-20% when it genuinely enhances the post) with a concise 1-sentence description of an inline "
+            "visual attachment (such as a reaction image, simple diagram, doodle, or visual joke grounded in the discussion)."
+        )
     )
     prompt_parts.append(
         f"Task: compose a single {node_type} in {space.display_name}. {title_hint}{fanwork_hint} "

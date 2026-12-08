@@ -112,6 +112,26 @@ function deriveFollowerCounts(
   return { followers, following };
 }
 
+function getVisiblePwitterTags(node: FeedNode): string[] {
+  if (
+    node.node_type === "reply" ||
+    node.node_type === "author_post" ||
+    node.node_type === "mod_notice"
+  ) {
+    return [];
+  }
+  const tags = node.payload.tags;
+  if (!tags || tags.length === 0) return [];
+  if (node.node_type === "fanwork") {
+    return tags.slice(0, 2);
+  }
+  let h = 0;
+  for (let i = 0; i < node.id.length; i += 1) {
+    h = (h * 31 + node.id.charCodeAt(i)) % 997;
+  }
+  return h % 10 < 4 ? tags.slice(0, 1) : [];
+}
+
 interface PwitterPostCardProps {
   node: FeedNode;
   currentPlatformId: string;
@@ -242,17 +262,28 @@ function PwitterPostCard({
             {node.payload.body}
           </p>
 
-          {node.node_type === "fanwork" && node.payload.media_desc && (
-            <div className="mt-2.5 overflow-hidden rounded-2xl border border-[#2F3336] bg-[#16181C]">
-              <div className="flex items-center gap-2 bg-gradient-to-r from-fuchsia-600/25 via-indigo-600/20 to-sky-600/20 px-3.5 py-2 text-xs font-semibold text-fuchsia-200">
-                <Image className="h-4 w-4 text-fuchsia-300" />
-                <span>Fanwork Attachment</span>
+          {node.payload.media_desc &&
+            (node.node_type === "fanwork" ? (
+              <div className="mt-2.5 overflow-hidden rounded-2xl border border-[#2F3336] bg-[#16181C]">
+                <div className="flex items-center gap-2 bg-gradient-to-r from-fuchsia-600/25 via-indigo-600/20 to-sky-600/20 px-3.5 py-2 text-xs font-semibold text-fuchsia-200">
+                  <Image className="h-4 w-4 text-fuchsia-300" />
+                  <span>Fanwork Attachment</span>
+                </div>
+                <p className="px-3.5 py-2.5 text-[13px] leading-relaxed text-[#D7DADC]">
+                  {node.payload.media_desc}
+                </p>
               </div>
-              <p className="px-3.5 py-2.5 text-[13px] leading-relaxed text-[#D7DADC]">
-                {node.payload.media_desc}
-              </p>
-            </div>
-          )}
+            ) : (
+              <div className="mt-2 overflow-hidden rounded-2xl border border-[#2F3336] bg-[#16181C]/90 px-3.5 py-2.5">
+                <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-[#71767B]">
+                  <Image className="h-3.5 w-3.5" />
+                  <span>Attached Media</span>
+                </div>
+                <p className="text-[13px] leading-relaxed text-[#B8BEC2]">
+                  {node.payload.media_desc}
+                </p>
+              </div>
+            ))}
 
           {node.quoted_node && (
             <div
@@ -303,23 +334,27 @@ function PwitterPostCard({
             </div>
           )}
 
-          {node.payload.tags.length > 0 && (
-            <div className="mt-1.5 flex flex-wrap gap-2">
-              {node.payload.tags.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onClickTag(tag);
-                  }}
-                  className="text-[13px] text-[#1D9BF0] hover:underline"
-                >
-                  #{tag}
-                </button>
-              ))}
-            </div>
-          )}
+          {(() => {
+            const visibleTags = getVisiblePwitterTags(node);
+            if (visibleTags.length === 0) return null;
+            return (
+              <div className="mt-1.5 flex flex-wrap gap-2">
+                {visibleTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onClickTag(tag);
+                    }}
+                    className="text-[13px] text-[#71767B] hover:text-[#1D9BF0] hover:underline"
+                  >
+                    #{tag}
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
 
           <div className="mt-2.5 flex max-w-[460px] items-center justify-between text-[13px] text-[#71767B]">
             <button
@@ -1626,17 +1661,28 @@ export function PwitterView({
                           {focalNode.payload.body}
                         </p>
 
-                        {focalNode.node_type === "fanwork" && focalNode.payload.media_desc && (
-                          <div className="mt-3 overflow-hidden rounded-2xl border border-[#2F3336] bg-[#16181C]">
-                            <div className="flex items-center gap-2 bg-gradient-to-r from-fuchsia-600/25 via-indigo-600/20 to-sky-600/20 px-3.5 py-2 text-xs font-semibold text-fuchsia-200">
-                              <Image className="h-4 w-4 text-fuchsia-300" />
-                              <span>Fanwork Attachment</span>
+                        {focalNode.payload.media_desc &&
+                          (focalNode.node_type === "fanwork" ? (
+                            <div className="mt-3 overflow-hidden rounded-2xl border border-[#2F3336] bg-[#16181C]">
+                              <div className="flex items-center gap-2 bg-gradient-to-r from-fuchsia-600/25 via-indigo-600/20 to-sky-600/20 px-3.5 py-2 text-xs font-semibold text-fuchsia-200">
+                                <Image className="h-4 w-4 text-fuchsia-300" />
+                                <span>Fanwork Attachment</span>
+                              </div>
+                              <p className="px-3.5 py-2.5 text-[14px] leading-relaxed text-[#D7DADC]">
+                                {focalNode.payload.media_desc}
+                              </p>
                             </div>
-                            <p className="px-3.5 py-2.5 text-[14px] leading-relaxed text-[#D7DADC]">
-                              {focalNode.payload.media_desc}
-                            </p>
-                          </div>
-                        )}
+                          ) : (
+                            <div className="mt-3 overflow-hidden rounded-2xl border border-[#2F3336] bg-[#16181C]/90 px-3.5 py-2.5">
+                              <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-[#71767B]">
+                                <Image className="h-3.5 w-3.5" />
+                                <span>Attached Media</span>
+                              </div>
+                              <p className="text-[14px] leading-relaxed text-[#B8BEC2]">
+                                {focalNode.payload.media_desc}
+                              </p>
+                            </div>
+                          ))}
 
                         {focalNode.quoted_node && (
                           <div
@@ -1675,20 +1721,24 @@ export function PwitterView({
                           </div>
                         )}
 
-                        {focalNode.payload.tags.length > 0 && (
-                          <div className="mt-2.5 flex flex-wrap gap-2">
-                            {focalNode.payload.tags.map((tag) => (
-                              <button
-                                key={tag}
-                                type="button"
-                                onClick={() => handleClickTag(tag)}
-                                className="text-[14px] text-[#1D9BF0] hover:underline"
-                              >
-                                #{tag}
-                              </button>
-                            ))}
-                          </div>
-                        )}
+                        {(() => {
+                          const visibleTags = getVisiblePwitterTags(focalNode);
+                          if (visibleTags.length === 0) return null;
+                          return (
+                            <div className="mt-2.5 flex flex-wrap gap-2">
+                              {visibleTags.map((tag) => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() => handleClickTag(tag)}
+                                  className="text-[13px] text-[#71767B] hover:text-[#1D9BF0] hover:underline"
+                                >
+                                  #{tag}
+                                </button>
+                              ))}
+                            </div>
+                          );
+                        })()}
 
                         <div className="mt-3 text-[14px] text-[#71767B]">
                           {focalNode.sim_timestamp} ·{" "}

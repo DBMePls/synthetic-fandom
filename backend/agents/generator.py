@@ -158,7 +158,8 @@ async def generate_single_node(
             else _synthesize_fallback_media_desc(title, body)
         )
     else:
-        media_desc = None
+        raw_media = (parsed.media_desc or "").strip()
+        media_desc = raw_media[:220].rstrip() if raw_media else None
 
     tags = [t.strip().lower() for t in parsed.tags if t.strip()][:3]
     if not tags:
@@ -209,6 +210,7 @@ async def generate_wave_nodes(
     stage: str,
     sim_day: int,
     timestamps: Sequence[str],
+    sim_days: Sequence[int] | None = None,
     current_chapter_num: int = 1,
     tracker: TickUsageTracker | None = None,
     allow_detached_overflow: bool = False,
@@ -222,7 +224,11 @@ async def generate_wave_nodes(
             prompt,
             tick_id=tick_id,
             stage=stage,
-            sim_day=sim_day,
+            sim_day=(
+                sim_days[idx]
+                if (sim_days is not None and idx < len(sim_days))
+                else sim_day
+            ),
             sim_timestamp=timestamps[idx] if idx < len(timestamps) else timestamps[-1],
             current_chapter_num=current_chapter_num,
             tracker=tracker,

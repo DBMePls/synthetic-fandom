@@ -590,3 +590,169 @@ def test_wave1b_excludes_osmosis_and_wave2b_caps_per_author(tmp_path: Path) -> N
 
     w2b_counts = Counter(n.author_id for n in nodes if n.stage == "wave_2b")
     assert all(cnt <= 2 for cnt in w2b_counts.values())
+
+
+def test_long_horizon_universal_fixes_unit_coverage(tmp_path: Path) -> None:
+    from backend.agents.aftermath import run_aftermath
+    from backend.agents.generator import generate_single_node
+    from backend.core.dynamics import (
+        compute_thread_friction,
+        evaluate_moderation_candidates,
+        update_project_dynamics,
+    )
+    from backend.core.models import ProjectDynamics
+
+    # 1. No post-hiatus double-decay when unaccounted_gap_days=1 after a 60-day time_skip
+    dyn = ProjectDynamics(
+        visibility=0.38, stickiness=0.65, volatility=0.30, mood_inertia=0.50, active_reader_est=3000
+    )
+    res_rebound = update_project_dynamics(
+        dyn,
+        StorySignals(),
+        scale_preset="niche",
+        chapter_num=8,
+        days_since_last_chapter=61,
+        unaccounted_gap_days=1,
+        rng=random.Random(1),
+    )
+    assert res_rebound.dynamics.visibility > dyn.visibility
+
+    # 2. Thread friction triggers moderation at high volatility + peak-2 fighters, not at low cozy volatility
+    db = Database(tmp_path / "long_horizon.db")
+    db.init_schema()
+    proj = db.create_project("Long Story", "original", "mid")
+    vd_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "veddit")
+    pw_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "pwitter")
+    cart_pw = get_registry().get("pwitter")
+    carts = {c.platform_id: c for c in get_registry().list_all()}
+
+    u1 = _make_user(proj.id, "u1", "alpha_1", active_spaces=[vd_space.space_id, pw_space.space_id])
+    u2 = _make_user(proj.id, "u2", "beta_2", active_spaces=[vd_space.space_id, pw_space.space_id])
+    db.insert_users([u1, u2])
+    tick = db.create_tick(proj.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=2)
+
+    root = ContentNode(
+        id="r1", project_id=proj.id, platform_id="veddit", space_id=vd_space.space_id,
+        parent_id=None, root_id="r1", node_type="thread", author_id="u1", tick_id=tick.id,
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(title="Debate", body="Heated topic", tags=["debate"]),
+        metrics=ContentNodeMetrics(likes=5), status="active",
+    )
+    replies = [
+        ContentNode(
+            id=f"c{i}", project_id=proj.id, platform_id="veddit", space_id=vd_space.space_id,
+            parent_id="r1", root_id="r1", node_type="reply", author_id=("u2" if i % 2 else "u1"),
+            tick_id=tick.id, stage="wave_2a", sim_day=1, sim_timestamp=f"Day 0001 10:{10+i:02d}",
+            payload=ContentNodePayload(body=f"Sharp pushback {i}", tags=["debate"]),
+            metrics=ContentNodeMetrics(likes=3), status="active",
+        )
+        for i in range(8)
+    ]
+    db.insert_content_nodes([root, *replies])
+    frictions = {"u1": 0.85, "u2": 0.90}
+    f_cozy = compute_thread_friction([root, *replies], {"u1": 0.35, "u2": 0.40}, project_volatility=0.18)
+    f_heated = compute_thread_friction([root, *replies], frictions, project_volatility=0.82)
+    assert f_cozy < 0.70
+    assert f_heated >= 0.75
+    cands = evaluate_moderation_candidates(
+        [root, *replies], cartridges=carts, author_frictions=frictions, project_volatility=0.82
+    )
+    assert len(cands) == 1 and cands[0].root_id == "r1"
+
+    # 3. Aftermath rejects >7-word memes & preserves prior unresolved active_predictions
+    db.upsert_zeitgeist(
+        proj.id,
+        1,
+        ZeitgeistState(
+            active_predictions=[
+                ReceiptRef(node_id="r1", author_handle="alpha_1", chapter_num=1, note="Early Ch 1 bet")
+            ],
+            iconic_moments=[
+                ReceiptRef(node_id="r1", author_handle="alpha_1", chapter_num=1, note="Early Ch 1 moment")
+            ],
+        ),
+    )
+
+    class _AftermathCaptureAdapter:
+        async def generate(self, **kwargs: Any) -> ProviderResponse:
+            prompt = kwargs.get("prompt", "")
+            if "Update the global community cultural state" in prompt:
+                return ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "demographic_balance": "Balanced",
+                            "dominant_vibe": "Tense",
+                            "retire_meme_ids": [],
+                            "new_memes": [
+                                {"phrase": "short punchy meme", "origin_chapter": 2},
+                                {
+                                    "phrase": "this is a way too long full sentence that should never be accepted as a meme",
+                                    "origin_chapter": 2,
+                                },
+                            ],
+                            "fault_lines": ["Split A"],
+                            "fanon_myths": [],
+                            "author_perception": "Strong",
+                            "known_figure_notes": [],
+                            "platform_splits": [],
+                            "iconic_moments": [],
+                            "active_predictions": [
+                                {"node_id": "c0", "author_handle": "alpha_1", "chapter_num": 2, "note": "Ch 2 bet"}
+                            ],
+                            "resolve_prediction_node_ids": [],
+                            "space_culture_updates": [],
+                            "close_era": None,
+                            "splinter_space": None,
+                        }
+                    )
+                )
+            return ProviderResponse(text=json.dumps({"user_updates": [], "relationship_updates": []}))
+
+        async def count_tokens(self, **kwargs: Any) -> int:
+            return 100
+
+        async def create_cache(self, **kwargs: Any) -> tuple[str, int]:
+            return "c1", 100
+
+        async def delete_cache(self, cache_id: str) -> None:
+            return None
+
+    router_am = LLMRouter(LLMRouterConfig(), gemini_adapter=_AftermathCaptureAdapter())
+    am_res = asyncio.run(
+        run_aftermath(db, router_am, project=proj, tick=tick, current_chapter_num=2, cartridges=carts)
+    )
+    meme_phrases = [m.phrase for m in am_res.zeitgeist.active_memes_with_age]
+    assert meme_phrases == ["short punchy meme"]
+    pred_ids = [p.node_id for p in am_res.zeitgeist.active_predictions]
+    assert "r1" in pred_ids and "c0" in pred_ids
+
+    # 4. Generator preserves optional media_desc on non-fanwork posts
+    class _MediaAdapter(_AftermathCaptureAdapter):
+        async def generate(self, **kwargs: Any) -> ProviderResponse:
+            return ProviderResponse(
+                text=json.dumps(
+                    {
+                        "title": None,
+                        "body": "Look at this chart.",
+                        "media_desc": "A scribbled napkin diagram with red arrows.",
+                        "tags": ["theory"],
+                    }
+                )
+            )
+
+    router_m = LLMRouter(LLMRouterConfig(), gemini_adapter=_MediaAdapter())
+    access = resolve_story_access(
+        u1, current_chapter_num=2, wave_stage="wave_1b", full_story_cache=None,
+        checkpoint_cache=None, checkpoint_k=None, latest_chapter=None, project=proj, force_detached=True,
+    )
+    reg = compute_momentary_register(u1, cart_pw, rng=random.Random(1))
+    bp = build_agent_prompt(
+        db=db, project=proj, user=u1, cartridge=cart_pw, space=pw_space, node_type="post",
+        wave_stage="wave_1b", current_chapter_num=2, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=ZeitgeistState(), story_access=access, register=reg,
+    )
+    gen_node = asyncio.run(
+        generate_single_node(router_m, bp, tick_id=tick.id, stage="wave_1b", sim_day=2, sim_timestamp="Day 0002 10:00")
+    )
+    assert gen_node is not None
+    assert gen_node.payload.media_desc == "A scribbled napkin diagram with red arrows."

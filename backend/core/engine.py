@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import uuid
@@ -34,6 +35,7 @@ from backend.core.dynamics import (
     compute_reputation_updates,
     compute_target_count_updates,
     compute_thread_friction,
+    compute_time_skip_budget,
     compute_time_skip_decay,
     evaluate_moderation_candidates,
     evolve_reading_states,
@@ -183,6 +185,104 @@ def _stage_schedule(
         _format_sim_timestamp(day, int(round(lo + i * step)))
         for i in range(count)
     ]
+
+
+def _schedule_time_skip_round1(
+    count: int,
+    *,
+    start_sim_day: int,
+    end_sim_day: int,
+    rng: random.Random,
+) -> list[tuple[int, int, str]]:
+    """Return sorted, strictly unique (sim_day, minute, sim_timestamp) slots across [start+1, end]."""
+    if count <= 0:
+        return []
+    first_day = min(end_sim_day, start_sim_day + 1)
+    span = max(1, end_sim_day - first_day + 1)
+    days_pool = [first_day + i for i in range(span)]
+    weights = [
+        math.exp(-0.85 * i / max(1, span - 1)) if span > 1 else 1.0
+        for i in range(span)
+    ]
+    chosen_days = rng.choices(days_pool, weights=weights, k=count)
+
+    # Guarantee multi-day spread when delta_days >= 2 and count >= 2
+    target_distinct = min(span, count, 3)
+    if len(set(chosen_days)) < target_distinct:
+        spread_indices = [
+            int(round(i * (span - 1) / max(1, target_distinct - 1)))
+            for i in range(target_distinct)
+        ]
+        for idx, day_idx in enumerate(spread_indices):
+            chosen_days[idx] = first_day + day_idx
+
+    used: set[tuple[int, int]] = set()
+    slots: list[tuple[int, int]] = []
+    for day in chosen_days:
+        hi_min = 20 * 60 if day == end_sim_day else 21 * 60 + 30
+        minute = rng.randint(8 * 60, hi_min)
+        while (day, minute) in used:
+            minute += rng.randint(1, 3)
+            if minute > hi_min:
+                if day < end_sim_day:
+                    day += 1
+                    hi_min = 20 * 60 if day == end_sim_day else 21 * 60 + 30
+                    minute = 8 * 60
+                else:
+                    minute = 8 * 60
+                    while (day, minute) in used and minute < 22 * 60:
+                        minute += 1
+                    break
+        used.add((day, minute))
+        slots.append((day, minute))
+
+    slots.sort()
+    return [(d, m, _format_sim_timestamp(d, m)) for d, m in slots]
+
+
+def _schedule_time_skip_reply(
+    parent_day: int,
+    parent_min: int,
+    *,
+    max_day: int,
+    used_slots: set[tuple[int, int]],
+    rng: random.Random,
+) -> tuple[int, int, str]:
+    """Schedule a Round 2 hiatus reply strictly after its target with zero timestamp collisions."""
+    if parent_day < max_day and rng.random() < 0.30:
+        day = parent_day + 1
+        minute = rng.randint(8 * 60 + 30, 21 * 60)
+    else:
+        offset = rng.randint(15, 180)
+        cand_min = parent_min + offset
+        if cand_min <= 1435:
+            day = parent_day
+            minute = cand_min
+        elif parent_day < max_day:
+            day = parent_day + 1
+            minute = rng.randint(8 * 60 + 15, 13 * 60)
+        else:
+            day = parent_day
+            minute = min(1439, max(parent_min + 1, 1435))
+
+    # Enforce strict (day, minute) > (parent_day, parent_min) and uniqueness
+    if (day, minute) <= (parent_day, parent_min):
+        if parent_min < 1439:
+            day, minute = parent_day, parent_min + 1
+        elif parent_day < max_day:
+            day, minute = parent_day + 1, 8 * 60
+
+    while (day, minute) in used_slots:
+        if minute < 1439:
+            minute += 1
+        elif day < max_day:
+            day += 1
+            minute = 8 * 60
+        else:
+            break
+
+    used_slots.add((day, minute))
+    return day, minute, _format_sim_timestamp(day, minute)
 
 
 class SimulationEngine:
@@ -580,12 +680,29 @@ class SimulationEngine:
                 # 2. Stage 'spawn'
                 if _should_run("spawn"):
                     current_stage = "spawn"
+                    prior_ts_days = [
+                        t.sim_day
+                        for t in self.db.list_ticks(project.id)
+                        if t.tick_type == "time_skip" and t.status == "completed"
+                    ]
+                    latest_ts_day = max(prior_ts_days, default=0)
+                    prev_ch = (
+                        self.db.get_chapter(project.id, chapter_num - 1)
+                        if chapter_num > 1
+                        else None
+                    )
+                    prev_ch_day = prev_ch.published_sim_day if prev_ch is not None else 0
+                    if latest_ts_day > prev_ch_day:
+                        unaccounted_gap = max(0, tick.start_sim_day - latest_ts_day)
+                    else:
+                        unaccounted_gap = tick.metadata.days_since_last_chapter
                     dyn_res = update_project_dynamics(
                         project.dynamics,
                         latest_chapter.signals,
                         scale_preset=project.scale_preset,
                         chapter_num=chapter_num,
                         days_since_last_chapter=tick.metadata.days_since_last_chapter,
+                        unaccounted_gap_days=unaccounted_gap,
                         rng=self.rng,
                     )
                     all_users = self.db.list_users(project.id)
@@ -1236,7 +1353,10 @@ class SimulationEngine:
                         threads_by_root[n.root_id].append(n)
                     root_friction = {
                         rid: compute_thread_friction(
-                            grp, friction_map, relationships=all_relationships
+                            grp,
+                            friction_map,
+                            relationships=all_relationships,
+                            project_volatility=project.dynamics.volatility,
                         )
                         for rid, grp in threads_by_root.items()
                     }
@@ -1657,6 +1777,7 @@ class SimulationEngine:
                         cartridges=cartridges,
                         author_frictions=friction_map,
                         relationships=all_relationships,
+                        project_volatility=project.dynamics.volatility,
                     )
                     mod_nodes: list[ContentNode] = []
                     status_updates: dict[str, NodeStatus] = {}
@@ -2582,17 +2703,35 @@ class SimulationEngine:
                 checkpoint_k: int | None = tick.metadata.cache_stats.get("checkpoint_k")
                 chapter_num = project.last_chapter_num
 
-                # 2. Stage 'time_skip_wave' (ambient mini-wave with lazy cache policy)
+                # 2. Stage 'time_skip_wave' (2-round atomic hiatus wave with multi-day spread & lazy cache)
                 if _should_run("time_skip_wave"):
                     current_stage = "time_skip_wave"
-                    wave_count = max(
-                        2, min(10, round(2 + project.dynamics.visibility * 10))
+                    ts_budget = compute_time_skip_budget(
+                        project.dynamics,
+                        delta_days=delta_days,
+                        active_sim_count=len(active_sim_users),
+                        catalysts=tick.metadata.catalysts,
+                        max_cached_calls=self.router.config.max_cached_calls_per_tick,
+                        rng=self.rng,
                     )
-                    participants = self._sample_participants(
+                    r1_users = self._sample_participants(
                         active_sim_users,
-                        wave_count,
+                        ts_budget.round_1_count,
                         newcomer_share=0.0,
                         current_chapter_num=max(1, chapter_num),
+                    )
+                    r2_users = (
+                        self._sample_participants(
+                            active_sim_users,
+                            ts_budget.round_2_count,
+                            newcomer_share=0.0,
+                            current_chapter_num=max(1, chapter_num),
+                        )
+                        if ts_budget.round_2_count > 0
+                        else []
+                    )
+                    all_planned_users = list(
+                        {u.id: u for u in [*r1_users, *r2_users]}.values()
                     )
 
                     # Lazy cache policy for time_skip_wave:
@@ -2600,14 +2739,14 @@ class SimulationEngine:
                     # - full story warmed above explicit threshold only if >= 2 participating caught_up users
                     full_cache: StoryCacheHandle | None = None
                     cp_cache: StoryCacheHandle | None = None
-                    if chapter_num >= 1 and participants:
+                    if chapter_num >= 1 and all_planned_users:
                         chapters_up_to_n = self.db.list_chapters(
                             project.id, up_to_chapter_num=chapter_num
                         )
                         if chapters_up_to_n:
                             caught_up_count = sum(
                                 1
-                                for u in participants
+                                for u in all_planned_users
                                 if u.reading_state is not None
                                 and u.reading_state.status == "caught_up"
                             )
@@ -2622,7 +2761,7 @@ class SimulationEngine:
                             if chapter_num > 1 and checkpoint_k is not None:
                                 behind_at_k = sum(
                                     1
-                                    for u in participants
+                                    for u in all_planned_users
                                     if u.reading_state is not None
                                     and u.reading_state.status == "behind"
                                     and u.reading_state.last_chapter_read == checkpoint_k
@@ -2648,16 +2787,51 @@ class SimulationEngine:
                         if chapter_num >= 1
                         else None
                     )
+                    has_memes = bool(zeitgeist.active_memes_with_age)
 
-                    ts_prompts: list[BrokeredPrompt] = []
-                    for u in participants:
+                    r1_schedule = _schedule_time_skip_round1(
+                        len(r1_users),
+                        start_sim_day=tick.start_sim_day,
+                        end_sim_day=tick.sim_day,
+                        rng=self.rng,
+                    )
+                    used_slots: set[tuple[int, int]] = {
+                        (d, m) for d, m, _ in r1_schedule
+                    }
+
+                    # Round 1: delayed replies to prior threads + fresh hiatus roots/fanworks
+                    r1_prompts: list[BrokeredPrompt] = []
+                    r1_days: list[int] = []
+                    r1_timestamps: list[str] = []
+                    for idx, u in enumerate(r1_users):
                         picked = self._pick_user_platform_and_space(u, spaces_by_id)
                         if picked is None:
                             continue
                         cart, sp = picked
+                        node_day, _node_min, node_ts = r1_schedule[idx]
                         ntype = sample_node_type_for_wave(
                             u, cart, "time_skip_wave", rng=self.rng
                         )
+                        standalone_types: list[NodeType] = [
+                            nt
+                            for nt in cart.allowed_node_types
+                            if nt in ("post", "thread", "fanwork")
+                        ]
+                        if (
+                            r2_users
+                            and standalone_types
+                            and ntype in ("reply", "quote")
+                            and idx < max(1, len(r1_users) // 2)
+                            and self.rng.random() < 0.55
+                        ):
+                            ntype = sample_node_type_for_wave(
+                                u,
+                                cart,
+                                "time_skip_wave",
+                                allowed_override=standalone_types,
+                                rng=self.rng,
+                            )
+
                         target_node: ContentNode | None = None
                         quoted_node: ContentNode | None = None
                         bleed_exposed = False
@@ -2673,12 +2847,11 @@ class SimulationEngine:
                                 action_type=action,
                                 current_chapter_num=max(1, chapter_num),
                                 tick_chapter_map=tick_chapter_map,
-                                current_sim_day=tick.sim_day,
+                                current_sim_day=node_day,
                                 rng=self.rng,
                                 limit=5,
                             )
                             if cands:
-                                # Favor recent high-engagement fanwork or active threads
                                 cands.sort(
                                     key=lambda n: (
                                         1 if n.node_type == "fanwork" else 0,
@@ -2695,11 +2868,6 @@ class SimulationEngine:
                                     chosen, u, tick_chapter_map, max(1, chapter_num)
                                 )
                             else:
-                                standalone_types = [
-                                    nt
-                                    for nt in cart.allowed_node_types
-                                    if nt in ("post", "thread", "fanwork")
-                                ]
                                 ntype = (
                                     standalone_types[0]
                                     if standalone_types
@@ -2718,8 +2886,15 @@ class SimulationEngine:
                             force_detached=(chapter_num < 1),
                             rng=self.rng,
                         )
-                        reg = compute_momentary_register(u, cart, rng=self.rng)
-                        ts_prompts.append(
+                        reg = compute_momentary_register(
+                            u, cart, has_active_memes=has_memes, rng=self.rng
+                        )
+                        node_days_since = (
+                            max(0, node_day - project.last_chapter_sim_day)
+                            if chapter_num > 0
+                            else 0
+                        )
+                        r1_prompts.append(
                             build_agent_prompt(
                                 db=self.db,
                                 project=project,
@@ -2729,12 +2904,12 @@ class SimulationEngine:
                                 node_type=ntype,
                                 wave_stage="time_skip_wave",
                                 current_chapter_num=max(1, chapter_num),
-                                current_sim_day=tick.sim_day,
+                                current_sim_day=node_day,
                                 current_tick_id=tick.id,
                                 zeitgeist=zeitgeist,
                                 story_access=access,
                                 register=reg,
-                                days_since_last_chapter=tick.metadata.days_since_last_chapter,
+                                days_since_last_chapter=node_days_since,
                                 cadence_trend=tick.metadata.cadence_trend,
                                 target_node=target_node,
                                 quoted_node=quoted_node,
@@ -2745,22 +2920,155 @@ class SimulationEngine:
                                 outsider_bleed_exposed=bleed_exposed,
                             )
                         )
+                        r1_days.append(node_day)
+                        r1_timestamps.append(node_ts)
 
-                    ts_timestamps = [
-                        _format_sim_timestamp(tick.sim_day, 10 * 60 + idx * 15)
-                        for idx in range(max(1, len(ts_prompts)))
-                    ]
-                    wave_nodes = await generate_wave_nodes(
+                    r1_nodes = await generate_wave_nodes(
                         self.router,
-                        ts_prompts,
+                        r1_prompts,
                         tick_id=tick.id,
                         stage="time_skip_wave",
                         sim_day=tick.sim_day,
-                        timestamps=ts_timestamps,
+                        sim_days=r1_days,
+                        timestamps=r1_timestamps,
                         current_chapter_num=max(1, chapter_num),
                         tracker=tracker,
                         allow_detached_overflow=True,
                     )
+
+                    # Round 2: peer replies/quotes directly answering Round 1 hiatus posts
+                    r2_nodes: list[ContentNode] = []
+                    if r2_users and r1_nodes:
+                        r1_by_id = {n.id: n for n in r1_nodes}
+                        r1_openers = extract_overused_openers(r1_nodes)
+                        used_pairs: set[tuple[str, str]] = set()
+                        r2_target_counts: Counter[str] = Counter()
+                        r2_prompts: list[BrokeredPrompt] = []
+                        r2_days: list[int] = []
+                        r2_timestamps: list[str] = []
+
+                        for u in r2_users:
+                            eligible_r1 = [
+                                cand
+                                for cand in r1_nodes
+                                if cand.author_id != u.id
+                                and cand.space_id in u.active_spaces
+                                and cand.status == "active"
+                                and not cand.payload.is_megathread
+                                and (u.id, cand.id) not in used_pairs
+                            ]
+                            if not eligible_r1:
+                                continue
+                            eligible_r1.sort(
+                                key=lambda n: (
+                                    0 if n.parent_id is None else 1,
+                                    r2_target_counts[n.id],
+                                    n.sim_day,
+                                )
+                            )
+                            top_cands = eligible_r1[: min(4, len(eligible_r1))]
+                            target = self.rng.choice(top_cands)
+                            sp = spaces_by_id.get(target.space_id)
+                            if sp is None:
+                                continue
+                            cart = cartridges[target.platform_id]
+                            interactive_types: list[NodeType] = [
+                                nt
+                                for nt in cart.allowed_node_types
+                                if nt in ("reply", "quote")
+                            ]
+                            if not interactive_types:
+                                continue
+                            r2_ntype = sample_node_type_for_wave(
+                                u,
+                                cart,
+                                "time_skip_wave",
+                                allowed_override=interactive_types,
+                                rng=self.rng,
+                            )
+                            used_pairs.add((u.id, target.id))
+                            r2_target_counts[target.id] += 1
+
+                            parent_min = (
+                                _parse_minute_for_day(
+                                    target.sim_timestamp, target.sim_day
+                                )
+                                or 10 * 60
+                            )
+                            r2_day, _r2_min, r2_ts = _schedule_time_skip_reply(
+                                target.sim_day,
+                                parent_min,
+                                max_day=tick.sim_day,
+                                used_slots=used_slots,
+                                rng=self.rng,
+                            )
+                            access = resolve_story_access(
+                                u,
+                                current_chapter_num=max(1, chapter_num),
+                                wave_stage="time_skip_wave",
+                                full_story_cache=full_cache,
+                                checkpoint_cache=cp_cache,
+                                checkpoint_k=checkpoint_k,
+                                latest_chapter=latest_chapter,
+                                project=project,
+                                force_detached=(chapter_num < 1),
+                                rng=self.rng,
+                            )
+                            reg = compute_momentary_register(
+                                u, cart, has_active_memes=has_memes, rng=self.rng
+                            )
+                            own_intra = [n for n in r1_nodes if n.author_id == u.id]
+                            r2_days_since = (
+                                max(0, r2_day - project.last_chapter_sim_day)
+                                if chapter_num > 0
+                                else 0
+                            )
+                            r2_prompts.append(
+                                build_agent_prompt(
+                                    db=self.db,
+                                    project=project,
+                                    user=u,
+                                    cartridge=cart,
+                                    space=sp,
+                                    node_type=r2_ntype,
+                                    wave_stage="time_skip_wave",
+                                    current_chapter_num=max(1, chapter_num),
+                                    current_sim_day=r2_day,
+                                    current_tick_id=tick.id,
+                                    zeitgeist=zeitgeist,
+                                    story_access=access,
+                                    register=reg,
+                                    days_since_last_chapter=r2_days_since,
+                                    cadence_trend=tick.metadata.cadence_trend,
+                                    overused_openers=r1_openers,
+                                    intra_tick_own_nodes=own_intra,
+                                    target_node=target if r2_ntype == "reply" else None,
+                                    quoted_node=target if r2_ntype == "quote" else None,
+                                    relationships=rels_by_user.get(u.id, ()),
+                                    handle_by_id=handle_by_id,
+                                    author_roles_by_id=author_roles_by_id,
+                                    eras=eras,
+                                    extra_nodes_by_id=r1_by_id,
+                                )
+                            )
+                            r2_days.append(r2_day)
+                            r2_timestamps.append(r2_ts)
+
+                        if r2_prompts:
+                            r2_nodes = await generate_wave_nodes(
+                                self.router,
+                                r2_prompts,
+                                tick_id=tick.id,
+                                stage="time_skip_wave",
+                                sim_day=tick.sim_day,
+                                sim_days=r2_days,
+                                timestamps=r2_timestamps,
+                                current_chapter_num=max(1, chapter_num),
+                                tracker=tracker,
+                                allow_detached_overflow=True,
+                            )
+
+                    wave_nodes = [*r1_nodes, *r2_nodes]
                     friction_map = {
                         u.id: (u.temperament.friction if u.temperament else 0.5)
                         for u in active_sim_users

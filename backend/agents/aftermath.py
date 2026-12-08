@@ -100,6 +100,7 @@ class _MacroAftermathOutput(BaseModel):
     platform_splits: list[_PlatformSplitUpdate] = Field(default_factory=list)
     iconic_moments: list[ReceiptRef] = Field(default_factory=list)
     active_predictions: list[ReceiptRef] = Field(default_factory=list)
+    resolve_prediction_node_ids: list[str] = Field(default_factory=list)
     space_culture_updates: list[_SpaceCultureUpdate] = Field(default_factory=list)
     close_era: _CloseEraProposal | None = None
     splinter_space: _SplinterSpaceProposal | None = None
@@ -293,10 +294,11 @@ async def run_aftermath(
         "with a ~60-100 word local_culture_note describing that space's current vibe and norms.",
         f"For platform_splits: emit ONE entry for EVERY active platform ({', '.join(active_platforms)}) summarizing how its discourse differs.",
         "For active_memes_with_age: ONLY return retire_meme_ids (existing IDs to retire) and new_memes "
-        "(exact verbatim emergent nicknames/phrases quoted directly from the node snippets below; never paraphrase into dry sociological prose). "
+        "(short, punchy 2-6 word verbatim emergent nicknames, running jokes, or catchphrases quoted from the node snippets below—NEVER full sentences or plot summaries). "
         "Retire over-repeated or [STALE/OVERSATURATED] catchphrases promptly so community vocabulary evolves instead of freezing on a single phrase.",
-        "For iconic_moments (max 8) and active_predictions (max 8): ONLY emit real node_ids from the digest below, "
-        "and emit author_handle WITHOUT a leading '@' symbol.",
+        "For iconic_moments (max 8) and active_predictions (max 8): ONLY emit real node_ids from the digest below for NEW notable posts or unresolved predictions, "
+        "and emit author_handle WITHOUT a leading '@' symbol. Existing unresolved predictions and landmarks are preserved automatically; "
+        "emit resolve_prediction_node_ids ONLY for prior active_predictions that were clearly vindicated or disproven this cycle.",
     ]
     if known_figure_candidates:
         kf_lines = [
@@ -318,9 +320,21 @@ async def run_aftermath(
             f"on an eligible platform ({', '.join(sorted(splinter_eligible_platforms))}), "
             "emit platform_id, a short alphanumeric suffix, and a founding_context note; otherwise leave null."
         )
+    prior_pred_lines = [
+        f"  - node_id={p.node_id} | @{p.author_handle} (Ch {p.chapter_num}): {p.note}"
+        for p in prior_zg.active_predictions
+    ]
+    prior_iconic_lines = [
+        f"  - node_id={m.node_id} | @{m.author_handle} (Ch {m.chapter_num}): {m.note}"
+        for m in prior_zg.iconic_moments
+    ]
     call_a_sections.extend(
         [
             f"Existing aged memes:\n{chr(10).join(meme_lines) if meme_lines else '  (none)'}",
+            f"Existing unresolved predictions (emit node_id in resolve_prediction_node_ids only if paid off/disproven):\n"
+            + (chr(10).join(prior_pred_lines) if prior_pred_lines else "  (none)"),
+            f"Existing iconic moments:\n"
+            + (chr(10).join(prior_iconic_lines) if prior_iconic_lines else "  (none)"),
             f"Prior zeitgeist summary: vibe={prior_zg.dominant_vibe!r}; fault_lines={prior_zg.fault_lines}; "
             f"fanon_myths={prior_zg.fanon_myths}; author_perception={prior_zg.author_perception!r}",
             "Active spaces:\n"
@@ -355,13 +369,37 @@ async def run_aftermath(
         )
         for u in call_b_users
     ]
+    swept_by_id = {n.id: n for n in swept_nodes}
+    exchange_lines: list[str] = []
+    for n in swept_nodes:
+        if len(exchange_lines) >= 10:
+            break
+        target_id = n.parent_id or n.payload.quoted_node_id
+        if not target_id or n.author_id not in sim_by_id:
+            continue
+        target_node = swept_by_id.get(target_id) or db.get_content_node(project.id, target_id)
+        if (
+            target_node is None
+            or target_node.author_id == n.author_id
+            or target_node.author_id not in sim_by_id
+            or target_node.payload.is_megathread
+        ):
+            continue
+        a_handle = handle_by_id.get(n.author_id, "unknown")
+        b_handle = handle_by_id.get(target_node.author_id, "unknown")
+        exchange_lines.append(
+            f'- @{a_handle} (user_id={n.author_id}) -> @{b_handle} (user_id={target_node.author_id}): '
+            f'"{mask_node_body(n)[:120]}" [responding to: "{mask_node_body(target_node)[:100]}"]'
+        )
+
     call_b_sections = [
         f"Update personal evolution and notable peer ties for the listed simulated users after Chapter {current_chapter_num} (Day {tick.sim_day}).",
-        "For 'impacted' users: optionally provide 1 concise new_history_bullet, updated_lenses (0-3 strings), "
-        "and optional proposed_reading_status ('dropped_lurking' or 'behind' if strongly motivated; never jump readers ahead).",
+        "For 'impacted' users: ONLY emit new_history_bullet if the user had a genuinely new stance shift, milestone, or distinct reaction not already covered by their existing history (otherwise emit null); "
+        "optionally provide updated_lenses (0-3 strings) and proposed_reading_status ('dropped_lurking' or 'behind' if strongly motivated; never jump readers ahead).",
         "For 'stalest_regular' users: optionally provide lightweight updated_lenses drift only.",
         "For relationship_updates: optionally emit directed ties (user_a_id -> user_b_id, distinct IDs from this project) "
-        "with affinity_delta in [-1.0, 1.0] and a concise memory_note when two users had a memorable exchange or rivalry.",
+        "with affinity_delta in [-1.0, 1.0] (use negative values for heated disagreements/rivalries and positive values for camaraderie) "
+        "and a concise memory_note when two users had a memorable exchange or clash in the exchanges below.",
         "ONLY emit user_ids from the list below.",
     ]
     if existing_splinter_spaces:
@@ -376,6 +414,7 @@ async def run_aftermath(
     call_b_sections.extend(
         [
             f"Users:\n{chr(10).join(user_lines) if user_lines else '(none)'}",
+            f"Direct peer exchanges this cycle:\n{chr(10).join(exchange_lines) if exchange_lines else '(none)'}",
             f"Cycle digest:\n{digest_text}",
         ]
     )
@@ -416,8 +455,10 @@ async def run_aftermath(
         kept_memes = [m for m in aged_memes if m.id not in retire_set]
         seen_phrases = {m.phrase.strip().lower() for m in kept_memes}
         for nm in out_a.new_memes:
-            phrase = nm.phrase.strip()
-            if not phrase or phrase.lower() in seen_phrases:
+            phrase = " ".join(nm.phrase.strip().split())
+            if not phrase or len(phrase.split()) > 7 or len(phrase) > 55:
+                continue
+            if phrase.lower() in seen_phrases:
                 continue
             seen_phrases.add(phrase.lower())
             kept_memes.append(
@@ -467,6 +508,45 @@ async def run_aftermath(
             for kf in known_figure_candidates
         ]
 
+        resolved_pred_ids = {nid.strip() for nid in out_a.resolve_prediction_node_ids if nid.strip()}
+        new_iconic = _validate_receipts(out_a.iconic_moments)
+        new_preds = _validate_receipts(out_a.active_predictions)
+
+        def _merge_receipts(
+            prior: Sequence[ReceiptRef],
+            incoming: Sequence[ReceiptRef],
+            *,
+            exclude_ids: set[str] = set(),
+            max_items: int = 8,
+            keep_oldest: int = 4,
+        ) -> list[ReceiptRef]:
+            surviving = [r for r in prior if r.node_id not in exclude_ids]
+            by_id: dict[str, ReceiptRef] = {}
+            ordered: list[ReceiptRef] = []
+            for r in [*surviving, *incoming]:
+                if r.node_id in by_id:
+                    continue
+                by_id[r.node_id] = r
+                ordered.append(r)
+            if len(ordered) <= max_items:
+                return ordered
+            head = ordered[:keep_oldest]
+            tail = ordered[-(max_items - keep_oldest) :]
+            merged: list[ReceiptRef] = []
+            seen: set[str] = set()
+            for r in [*head, *tail]:
+                if r.node_id not in seen:
+                    seen.add(r.node_id)
+                    merged.append(r)
+            return merged[:max_items]
+
+        merged_iconic = _merge_receipts(prior_zg.iconic_moments, new_iconic)
+        merged_preds = _merge_receipts(
+            prior_zg.active_predictions,
+            new_preds,
+            exclude_ids=resolved_pred_ids,
+        )
+
         new_zeitgeist = ZeitgeistState(
             demographic_balance=_trim_words(out_a.demographic_balance, 80),
             dominant_vibe=_trim_words(out_a.dominant_vibe, 80),
@@ -480,8 +560,8 @@ async def run_aftermath(
                 for item in out_a.platform_splits
                 if item.platform_id.strip() and item.summary.strip()
             },
-            iconic_moments=_validate_receipts(out_a.iconic_moments),
-            active_predictions=_validate_receipts(out_a.active_predictions),
+            iconic_moments=merged_iconic,
+            active_predictions=merged_preds,
         )
         for item in out_a.space_culture_updates:
             canonical_sid = space_lookup.get(item.space_id.strip().lower())
