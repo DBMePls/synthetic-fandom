@@ -195,14 +195,17 @@ def compute_participation_budget(
     vis = dynamics.visibility
     vol = dynamics.volatility
 
-    # Base participants scale smoothly from sparse obscure (2-5) up to breakout (24-40)
-    base_total = 1.5 + (vis**1.25) * 34.0 + vol * 4.5
+    # Keep obscure genuinely sparse (2-5), while niche (~18-26) and mid (~26-36) feel lively
+    if vis < 0.15:
+        base_total = 1.5 + (vis**1.1) * 18.0 + vol * 2.5
+    else:
+        base_total = 14.0 + ((vis - 0.15) ** 0.85) * 32.0 + vol * 5.0
     if "discovery_spike" in catalysts or "viral_controversy" in catalysts:
         base_total *= 1.25
-    total = max(2, int(round(base_total * gen.uniform(0.90, 1.10))))
+    total = max(2, int(round(base_total * gen.uniform(0.92, 1.08))))
     if active_sim_count > 0:
         # Allow modest headroom above current cast for newly spawned users in this tick
-        total = min(total, max(3, active_sim_count + 8))
+        total = min(total, max(3, active_sim_count + 12))
 
     wave_1_count = max(1, round(total * 0.40))
     if wave_1_count <= 2:
@@ -229,7 +232,10 @@ def compute_participation_budget(
 
     target_soft_cap = int(30 + 40 * vis)
     if chapter_num == 1:
-        spawn_count = max(4, min(22, int(round(3 + vis * 24))))
+        if vis < 0.15:
+            spawn_count = max(4, min(7, int(round(3 + vis * 25))))
+        else:
+            spawn_count = max(12, min(26, int(round(10 + vis * 22))))
     else:
         headroom = max(0, target_soft_cap - active_sim_count)
         organic_influx = int(round(1 + vis * 7 + (3 if "discovery_spike" in catalysts else 0)))
@@ -515,7 +521,7 @@ def compute_pass1_metrics(
         caps = cartridge.metric_capabilities
         mult = float(caps.get("engagement_multiplier", 1.0))
         rep = max(0.0, author_reputations.get(node.author_id, 0.0))
-        rep_factor = 1.0 + math.log1p(rep) * 0.25
+        rep_factor = 1.5 if node.payload.is_megathread else (1.0 + math.log1p(rep) * 0.25)
 
         base_views = max(
             5,
@@ -528,12 +534,20 @@ def compute_pass1_metrics(
                 )
             ),
         )
-        likes = max(0, int(round(base_views * gen.uniform(0.04, 0.14))))
-        dislikes = (
-            max(0, int(round(likes * gen.uniform(0.02, 0.18))))
-            if caps.get("supports_dislikes")
-            else None
-        )
+        if node.payload.is_megathread:
+            likes = max(1, int(round(base_views * gen.uniform(0.10, 0.16))))
+            dislikes = (
+                min(int(likes * 0.08), max(0, int(round(likes * gen.uniform(0.01, 0.06)))))
+                if caps.get("supports_dislikes")
+                else None
+            )
+        else:
+            likes = max(0, int(round(base_views * gen.uniform(0.04, 0.14))))
+            dislikes = (
+                max(0, int(round(likes * gen.uniform(0.02, 0.18))))
+                if caps.get("supports_dislikes")
+                else None
+            )
         reposts = (
             max(0, int(round(likes * gen.uniform(0.05, 0.22))))
             if caps.get("supports_reposts")
@@ -603,7 +617,11 @@ def compute_pass2_metrics(
         quotes_count = raw_quotes if caps.get("supports_quotes") else None
 
         rep = max(0.0, author_reputations.get(node.author_id, 0.0))
-        rep_factor = 1.0 + math.log1p(rep) * 0.30
+        rep_factor = (
+            max(1.6, 1.0 + math.log1p(rep) * 0.30)
+            if node.payload.is_megathread
+            else (1.0 + math.log1p(rep) * 0.30)
+        )
         discourse_activity = 1.0 + replies_count * 1.4 + raw_quotes * 2.2
         heavy_tail = gen.lognormvariate(0.0, 0.35)
         friction = thread_friction_by_root.get(node.root_id, 0.3)
@@ -621,22 +639,31 @@ def compute_pass2_metrics(
             ),
         )
 
-        # High friction + heavy quote/reply pile-on depresses like ratio (authentic ratios)
-        ratio_drag = 1.0 - 0.45 * friction * min(1.0, (replies_count + raw_quotes) / 5.0)
-        like_rate = _clamp(0.08 * ratio_drag * gen.uniform(0.75, 1.35), 0.01, 0.25)
-        likes = max(node.metrics.likes, int(round(views * like_rate)))
+        if node.payload.is_megathread:
+            # Pinned chapter megathreads reflect community visibility upvotes rather than comment friction
+            like_rate = _clamp(gen.uniform(0.12, 0.22), 0.10, 0.28)
+            likes = max(node.metrics.likes, int(round(views * like_rate)))
+            dislikes: int | None = None
+            if caps.get("supports_dislikes"):
+                raw_dislikes = int(round(views * gen.uniform(0.004, 0.02)))
+                dislikes = min(max(0, int(likes * 0.15)), max(node.metrics.dislikes or 0, raw_dislikes))
+        else:
+            # High friction + heavy quote/reply pile-on depresses like ratio (authentic ratios)
+            ratio_drag = 1.0 - 0.45 * friction * min(1.0, (replies_count + raw_quotes) / 5.0)
+            like_rate = _clamp(0.08 * ratio_drag * gen.uniform(0.75, 1.35), 0.01, 0.25)
+            likes = max(node.metrics.likes, int(round(views * like_rate)))
 
-        dislikes: int | None = None
-        if caps.get("supports_dislikes"):
-            dislike_rate = _clamp(
-                (0.01 + 0.14 * friction * (0.4 + 0.6 * dynamics.volatility))
-                * gen.uniform(0.70, 1.35),
-                0.0,
-                0.30,
-            )
-            dislikes = max(
-                node.metrics.dislikes or 0, int(round(views * dislike_rate))
-            )
+            dislikes = None
+            if caps.get("supports_dislikes"):
+                dislike_rate = _clamp(
+                    (0.01 + 0.14 * friction * (0.4 + 0.6 * dynamics.volatility))
+                    * gen.uniform(0.70, 1.35),
+                    0.0,
+                    0.30,
+                )
+                dislikes = max(
+                    node.metrics.dislikes or 0, int(round(views * dislike_rate))
+                )
 
         reposts: int | None = None
         if caps.get("supports_reposts"):

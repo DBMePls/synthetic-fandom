@@ -542,16 +542,19 @@ class GeminiProviderAdapter:
         except Exception as exc:
             err_lower = str(exc).lower()
             if use_thinking_budget and (
-                "thinking" in err_lower or "budget" in err_lower
+                "thinking" in err_lower
+                or "budget" in err_lower
+                or "invalid_argument" in err_lower
+                or "400" in err_lower
             ):
                 assert thinking_budget is not None
-                self._unsupported_thinking_models.add((model, thinking_budget))
                 config_kwargs.pop("thinking_config", None)
                 resp = await client.aio.models.generate_content(
                     model=model,
                     contents=contents,
                     config=types.GenerateContentConfig(**config_kwargs),
                 )
+                self._unsupported_thinking_models.add((model, thinking_budget))
             else:
                 raise
 

@@ -132,10 +132,10 @@ async def spawn_user_cohort(
         [
             "",
             "Structural Persona Requirements (strictly abstract; NO fandom clichés, NO catchphrases, NO slang):",
-            "- identity_anchor: 1 concise sentence capturing age bracket, background, baseline internet habits, and asymmetric interpretive priors or blind spots (what storytelling choices they instinctively excuse vs. refuse to forgive).",
+            "- identity_anchor: 1 concise sentence capturing an everyday, grounded human background (ordinary job, school, hobbies, daily routine), baseline internet habits, and asymmetric interpretive priors or blind spots (what storytelling choices they instinctively excuse vs. refuse to forgive). Avoid clinical sociology jargon or literary-theory vocabulary.",
             "- style_fingerprint: 1 concise descriptor across orthogonal writing-mechanics axes ONLY (casing habit, punctuation density, sentence rhythm/fragmentation, paragraphing preference). Never include slang or catchphrases.",
             "- temperament: continuous floats 0.0-1.0 for stubbornness, friction, irony_shield, effort; spread widely across the cohort.",
-            "- current_lenses: 0 to 3 concise freeform strings (empty lists and non-character-focused interests are valid).",
+            "- current_lenses: 0 to 3 concise, casual or blunt personal interests in plain everyday wording (empty lists and non-character-focused interests are valid; avoid academic or media-studies phrasing).",
             "- Roughly 15-20% of readers should carry an abstract recurring output habit (such as visual concepts, structural breakdowns, or transformative riffs) without rigid role labels.",
             "- Handle diversity: vary handle lengths, word structures, and numeric/separator patterns; avoid repeating existing handle patterns.",
         ]

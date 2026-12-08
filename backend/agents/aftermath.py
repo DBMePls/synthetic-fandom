@@ -39,6 +39,20 @@ class _NewMemeDelta(BaseModel):
     origin_chapter: int = Field(ge=1)
 
 
+class _SpaceCultureUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    space_id: str
+    local_culture_note: str
+
+
+class _PlatformSplitUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    platform_id: str
+    summary: str
+
+
 class _MacroAftermathOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -49,10 +63,10 @@ class _MacroAftermathOutput(BaseModel):
     fault_lines: list[str] = Field(default_factory=list)
     fanon_myths: list[str] = Field(default_factory=list)
     author_perception: str = ""
-    platform_splits: dict[str, str] = Field(default_factory=dict)
+    platform_splits: list[_PlatformSplitUpdate] = Field(default_factory=list)
     iconic_moments: list[ReceiptRef] = Field(default_factory=list)
     active_predictions: list[ReceiptRef] = Field(default_factory=list)
-    space_culture_notes: dict[str, str] = Field(default_factory=dict)
+    space_culture_updates: list[_SpaceCultureUpdate] = Field(default_factory=list)
 
 
 class _UserEvolutionDelta(BaseModel):
@@ -193,19 +207,24 @@ async def run_aftermath(
     ]
 
     # Call A prompt (Macro Cultural Aftermath)
+    active_platforms = sorted({s.platform_id for s in spaces})
     call_a_prompt = "\n\n".join(
         [
             f"Update the global community cultural state after Chapter {current_chapter_num} (Day {tick.sim_day}).",
-            "Keep total cultural state concise (~450-600 words total) and each space_culture_note ~60-100 words.",
+            "Keep total cultural state concise (~450-600 words total).",
+            "For space_culture_updates: emit ONE entry for EVERY active space listed below using its exact space_id, "
+            "with a ~60-100 word local_culture_note describing that space's current vibe and norms.",
+            f"For platform_splits: emit ONE entry for EVERY active platform ({', '.join(active_platforms)}) summarizing how its discourse differs.",
             "For active_memes_with_age: ONLY return retire_meme_ids (existing IDs to retire) and new_memes "
             "(exact verbatim emergent nicknames/phrases quoted directly from the node snippets below; never paraphrase into dry sociological prose).",
-            "For iconic_moments (max 8) and active_predictions (max 8): ONLY emit real node_ids from the digest below.",
+            "For iconic_moments (max 8) and active_predictions (max 8): ONLY emit real node_ids from the digest below, "
+            "and emit author_handle WITHOUT a leading '@' symbol.",
             f"Existing aged memes:\n{chr(10).join(meme_lines) if meme_lines else '  (none)'}",
             f"Prior zeitgeist summary: vibe={prior_zg.dominant_vibe!r}; fault_lines={prior_zg.fault_lines}; "
             f"fanon_myths={prior_zg.fanon_myths}; author_perception={prior_zg.author_perception!r}",
             "Active spaces:\n"
             + "\n".join(
-                f"  - {s.space_id} ({s.display_name}): {s.local_culture_note or '(empty)'}"
+                f"  - space_id={s.space_id} | display_name={s.display_name} | current_note={s.local_culture_note or '(empty)'}"
                 for s in spaces
             ),
             f"Top verbatim node snippets from this cycle:\n{digest_text}",
@@ -295,13 +314,22 @@ async def run_aftermath(
             for ref in refs:
                 if ref.node_id in seen_ids:
                     continue
-                if db.get_content_node(project.id, ref.node_id) is None:
+                node = db.get_content_node(project.id, ref.node_id)
+                if node is None:
                     continue
                 seen_ids.add(ref.node_id)
-                valid.append(ref)
+                clean_handle = (
+                    handle_by_id.get(node.author_id) or ref.author_handle
+                ).strip().lstrip("@")
+                valid.append(ref.model_copy(update={"author_handle": clean_handle}))
                 if len(valid) >= 8:
                     break
             return valid
+
+        space_lookup: dict[str, str] = {}
+        for sp in spaces:
+            space_lookup[sp.space_id.lower()] = sp.space_id
+            space_lookup[sp.display_name.lower()] = sp.space_id
 
         new_zeitgeist = ZeitgeistState(
             demographic_balance=_trim_words(out_a.demographic_balance, 80),
@@ -312,16 +340,17 @@ async def run_aftermath(
             author_perception=_trim_words(out_a.author_perception, 80),
             known_figures=[],  # Phase 1 invariant: stays []
             platform_splits={
-                k.strip(): _trim_words(v, 60)
-                for k, v in out_a.platform_splits.items()
-                if k.strip() and v.strip()
+                item.platform_id.strip().lower(): _trim_words(item.summary, 60)
+                for item in out_a.platform_splits
+                if item.platform_id.strip() and item.summary.strip()
             },
             iconic_moments=_validate_receipts(out_a.iconic_moments),
             active_predictions=_validate_receipts(out_a.active_predictions),
         )
-        for sid, note in out_a.space_culture_notes.items():
-            if sid in active_space_ids and note.strip():
-                space_notes[sid] = _trim_words(note, 100)
+        for item in out_a.space_culture_updates:
+            canonical_sid = space_lookup.get(item.space_id.strip().lower())
+            if canonical_sid and canonical_sid in active_space_ids and item.local_culture_note.strip():
+                space_notes[canonical_sid] = _trim_words(item.local_culture_note, 100)
     else:
         new_zeitgeist = prior_zg.model_copy(
             update={"active_memes_with_age": aged_memes, "known_figures": []}

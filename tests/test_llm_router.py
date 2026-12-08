@@ -592,7 +592,7 @@ def test_gemini_thinking_budget_by_role_and_unsupported_fallback() -> None:
                     and fail_first_thinking
                 ):
                     fail_first_thinking = False
-                    raise RuntimeError("400 INVALID_ARGUMENT: thinking_budget=0 is not supported")
+                    raise RuntimeError("400 INVALID_ARGUMENT: Request contains an invalid argument.")
                 return SimpleNamespace(
                     text='{"summary": "ok", "score": 5}',
                     usage_metadata=SimpleNamespace(

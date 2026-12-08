@@ -112,16 +112,16 @@ def test_run_aftermath_hard_validation_and_pending_sweep(tmp_db: Database) -> No
             "fault_lines": ["split A"],
             "fanon_myths": ["myth A"],
             "author_perception": "engaged",
-            "platform_splits": {"pwitter": "fast"},
+            "platform_splits": [{"platform_id": "pwitter", "summary": "fast"}],
             "iconic_moments": [
-                {"node_id": "real_n1", "author_handle": "sim1", "chapter_num": 1, "note": "valid"},
+                {"node_id": "real_n1", "author_handle": "@sim1", "chapter_num": 1, "note": "valid"},
                 {"node_id": "hallucinated_id", "author_handle": "ghost", "chapter_num": 1, "note": "bad"},
             ],
             "active_predictions": [],
-            "space_culture_notes": {
-                "pwitter:global": "Fast reactions.",
-                "fake:space": "Should be dropped.",
-            },
+            "space_culture_updates": [
+                {"space_id": "pwitter:global", "local_culture_note": "Fast reactions."},
+                {"space_id": "fake:space", "local_culture_note": "Should be dropped."},
+            ],
         }
         micro = {
             "user_updates": [
@@ -156,8 +156,10 @@ def test_run_aftermath_hard_validation_and_pending_sweep(tmp_db: Database) -> No
         assert "retire me" not in meme_by_phrase
         assert meme_by_phrase["keep me"].age_ticks == 2
         assert meme_by_phrase["Exact emergent phrase!"].age_ticks == 0
-        # Hallucinated node_id dropped
+        # Hallucinated node_id dropped & leading '@' stripped from author_handle
         assert [r.node_id for r in res.zeitgeist.iconic_moments] == ["real_n1"]
+        assert res.zeitgeist.iconic_moments[0].author_handle == "sim1"
+        assert res.zeitgeist.platform_splits == {"pwitter": "fast"}
         # Unknown space_id dropped
         assert list(res.space_culture_notes.keys()) == ["pwitter:global"]
         # Non-sim & ghost user_ids dropped; behind(0) clamped to osmosis_only

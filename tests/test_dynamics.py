@@ -60,6 +60,12 @@ def test_participation_budget_sparse_obscure_skips_wave1a() -> None:
     assert budget_obs.wave_1b_count == budget_obs.wave_1_count
     assert 0.10 <= budget_obs.newcomer_share <= 0.18
 
+    niche_dyn = default_dynamics_for_scale("niche")
+    budget_niche = compute_participation_budget(
+        niche_dyn, active_sim_count=16, chapter_num=1, rng=random.Random(3)
+    )
+    assert 16 <= budget_niche.total_participants <= 26
+
     breakout_dyn = default_dynamics_for_scale("breakout")
     budget_brk = compute_participation_budget(
         breakout_dyn, active_sim_count=50, chapter_num=3, rng=random.Random(3)
@@ -187,6 +193,8 @@ def test_two_pass_metrics_and_reputation_exclusions(tmp_db: Database) -> None:
     assert m2["vr"].replies_count == 3  # vr1, vr2, vm all descendants in subtree
     assert m2["vr1"].replies_count == 1  # child reply uses direct children
     assert m2["vr"].quotes_count is None
+    # Pinned megathread net score stays >= 0 even under high comment friction
+    assert (m2["vr"].likes - (m2["vr"].dislikes or 0)) >= 0
 
     # Reputation excludes is_megathread and mod_notice
     rep_only_excluded = compute_reputation_updates(

@@ -113,10 +113,12 @@ class _FullEngineMockAdapter:
                         "fault_lines": ["pacing debate"],
                         "fanon_myths": [],
                         "author_perception": "consistent",
-                        "platform_splits": {},
+                        "platform_splits": [{"platform_id": "pwitter", "summary": "fast takes"}],
                         "iconic_moments": [],
                         "active_predictions": [],
-                        "space_culture_notes": {},
+                        "space_culture_updates": [
+                            {"space_id": "pwitter:global", "local_culture_note": "Brisk timeline."}
+                        ],
                     }
                 ),
                 prompt_tokens=50,

@@ -128,7 +128,7 @@ export function ZeitgeistInspector({
                       className="rounded border border-slate-800 bg-slate-950 p-2"
                     >
                       <div className="font-medium text-indigo-300">
-                        @{ref.author_handle} · Ch {ref.chapter_num}
+                        @{ref.author_handle.replace(/^@+/, "")} · Ch {ref.chapter_num}
                       </div>
                       <p className="mt-0.5 text-slate-300">{ref.note}</p>
                     </div>
@@ -149,7 +149,7 @@ export function ZeitgeistInspector({
                       className="rounded border border-slate-800 bg-slate-950 p-2"
                     >
                       <div className="font-medium text-emerald-300">
-                        @{ref.author_handle} · Ch {ref.chapter_num}
+                        @{ref.author_handle.replace(/^@+/, "")} · Ch {ref.chapter_num}
                       </div>
                       <p className="mt-0.5 text-slate-300">{ref.note}</p>
                     </div>

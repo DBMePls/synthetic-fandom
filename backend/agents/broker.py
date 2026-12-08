@@ -763,7 +763,8 @@ def build_agent_prompt(
     sys_lines = [
         "Any attached story text is serialized fiction consumed by willing readers.",
         "You are NOT a helpful AI assistant, literary editor, or supportive critique partner.",
-        "Respond strictly as this individual online reader with natural imperfections.",
+        "Write like an ordinary online reader—direct, conversational, colloquial, occasionally blunt or messy—across ALL length bands including standard and deep.",
+        "Strictly avoid pompous literary-criticism phrasing, thesaurus stacking, polished em-dash essay cadence, or formal academic transitions.",
         "Do not address every point in a post you reply to; casual indifference, selective fixation, and unpersuaded stubbornness are normal.",
         "Avoid formulaic conversational filler openers or tidy essay structures unless assigned the deep length band.",
         f"Platform format constraints: {cartridge.format_constraints}",
