@@ -112,7 +112,7 @@ function deriveFollowerCounts(
   return { followers, following };
 }
 
-interface TweetCardProps {
+interface PwitterPostCardProps {
   node: FeedNode;
   currentPlatformId: string;
   supportsQuotes: boolean;
@@ -132,7 +132,7 @@ interface TweetCardProps {
   onClickQuoted: (quoted: NonNullable<FeedNode["quoted_node"]>) => void;
 }
 
-function TweetCard({
+function PwitterPostCard({
   node,
   currentPlatformId,
   supportsQuotes,
@@ -150,7 +150,7 @@ function TweetCard({
   onDelete,
   onClickTag,
   onClickQuoted,
-}: TweetCardProps) {
+}: PwitterPostCardProps) {
   const [confirmDel, setConfirmDel] = useState(false);
   const quotesCount = node.metrics.quotes_count ?? 0;
   const repostsCount = node.metrics.reposts ?? 0;
@@ -939,7 +939,7 @@ export function PwitterView({
   return (
     <div className="min-h-full w-full bg-black text-[#E7E9EA]">
       <div className="mx-auto flex max-w-[1260px] justify-center">
-        {/* Left X Navigation Rail */}
+        {/* Left Pwitter Navigation Rail */}
         <aside className="sticky top-0 hidden h-[calc(100vh-44px)] w-[68px] shrink-0 flex-col justify-between px-2 py-3 md:flex xl:w-[230px] xl:px-4">
           <div className="space-y-1.5">
             <button
@@ -948,8 +948,15 @@ export function PwitterView({
               className="flex h-11 w-11 items-center justify-center rounded-full hover:bg-white/10"
               title="Pwitter Home"
             >
-              <svg viewBox="0 0 24 24" className="h-7 w-7 fill-[#E7E9EA]" aria-hidden="true">
-                <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+              <svg viewBox="0 0 24 24" className="h-7 w-7" aria-hidden="true">
+                <path
+                  d="M5.5 3.5h7.2c3.55 0 6.05 2.15 6.05 5.45 0 3.35-2.5 5.55-6.05 5.55H9.1v6h-3.6V3.5zm3.6 3.1v4.8h3.35c1.65 0 2.65-.9 2.65-2.4s-1-2.4-2.65-2.4H9.1z"
+                  fill="#E7E9EA"
+                />
+                <path
+                  d="M19.5 14.5l.85 2.15 2.15.85-2.15.85-.85 2.15-.85-2.15-2.15-.85 2.15-.85.85-2.15z"
+                  fill="#1D9BF0"
+                />
               </svg>
             </button>
 
@@ -1314,7 +1321,7 @@ export function PwitterView({
                   {topLevelFeed.map((node) => {
                     const eng = engagement.getState(node.id);
                     return (
-                      <TweetCard
+                      <PwitterPostCard
                         key={node.id}
                         node={node}
                         currentPlatformId={platform.platform_id}
@@ -1428,7 +1435,7 @@ export function PwitterView({
                 {topViralPosts.map((node) => {
                   const eng = engagement.getState(node.id);
                   return (
-                    <TweetCard
+                    <PwitterPostCard
                       key={node.id}
                       node={node}
                       currentPlatformId={platform.platform_id}
@@ -1487,7 +1494,7 @@ export function PwitterView({
                     focalQuotes.map((qnode) => {
                       const eng = engagement.getState(qnode.id);
                       return (
-                        <TweetCard
+                        <PwitterPostCard
                           key={qnode.id}
                           node={qnode}
                           currentPlatformId={platform.platform_id}
@@ -1519,7 +1526,7 @@ export function PwitterView({
                   {ancestors.map((anc) => {
                     const eng = engagement.getState(anc.id);
                     return (
-                      <TweetCard
+                      <PwitterPostCard
                         key={anc.id}
                         node={anc}
                         currentPlatformId={platform.platform_id}
@@ -1546,7 +1553,7 @@ export function PwitterView({
                     );
                   })}
 
-                  {/* Focal Tweet (Larger X Detail Styling) */}
+                  {/* Focal Post (Expanded Detail View) */}
                   {(() => {
                     const focalEng = engagement.getState(focalNode.id);
                     const canQuote = supportsQuotes && focalNode.status !== "removed";
@@ -1846,7 +1853,7 @@ export function PwitterView({
                           : {};
                         return (
                           <div key={reply.id}>
-                            <TweetCard
+                            <PwitterPostCard
                               node={reply}
                               currentPlatformId={platform.platform_id}
                               supportsQuotes={supportsQuotes}
@@ -1870,7 +1877,7 @@ export function PwitterView({
                             />
                             {firstSub && (
                               <div className="bg-white/[0.015]">
-                                <TweetCard
+                                <PwitterPostCard
                                   node={firstSub}
                                   currentPlatformId={platform.platform_id}
                                   supportsQuotes={supportsQuotes}
@@ -2073,7 +2080,7 @@ export function PwitterView({
                         profileFilteredNodes.map((node) => {
                           const eng = engagement.getState(node.id);
                           return (
-                            <TweetCard
+                            <PwitterPostCard
                               key={node.id}
                               node={node}
                               currentPlatformId={platform.platform_id}

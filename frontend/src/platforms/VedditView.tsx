@@ -445,7 +445,7 @@ function CommentBranch({
                 )}
               </div>
 
-              {/* Inline Reddit Reply Editor directly beneath this exact comment */}
+              {/* Inline Veddit Reply Editor directly beneath this exact comment */}
               {isReplyingHere && selectedAccount && (
                 <form
                   onSubmit={async (e) => {
@@ -657,7 +657,7 @@ export function VedditView({
     onGoBack();
   }, [onGoBack]);
 
-  // Load Reddit user profile when on profile route
+  // Load Veddit user profile when on profile route
   useEffect(() => {
     if (currentRoute.kind !== "profile") return;
     let cancelled = false;
@@ -950,7 +950,7 @@ export function VedditView({
 
   return (
     <div className="min-h-full w-full bg-[#0B1416] text-[#D7DADC]">
-      {/* Top Subreddit Banner Strip */}
+      {/* Top Community Banner Strip */}
       <div className="border-b border-[#343536] bg-[#1A1A1B]">
         <CoverBanner
           seed={activeSpace?.space_id ?? "veddit_all"}
@@ -994,7 +994,7 @@ export function VedditView({
                 ))}
               </select>
 
-              {/* Active Reddit Account Switcher Pill */}
+              {/* Active Veddit Account Switcher Pill */}
               {selectedAccount && (
                 <div className="relative">
                   <button
@@ -1103,7 +1103,7 @@ export function VedditView({
 
           {activeSpace && !activeSpace.is_default && activeSpace.founding_context && (
             <div className="mt-2.5 rounded-md border border-amber-500/30 bg-amber-950/25 px-3 py-1.5 text-xs text-amber-200">
-              <strong>Splinter Subreddit:</strong> {activeSpace.founding_context}
+              <strong>Splinter Community:</strong> {activeSpace.founding_context}
             </div>
           )}
 
@@ -1146,9 +1146,9 @@ export function VedditView({
         </div>
       </div>
 
-      {/* Modern Reddit 3-Column Body */}
+      {/* Veddit 3-Column Body */}
       <div className="mx-auto flex max-w-[1360px] gap-5 px-4 py-4">
-        {/* Left Collapsible Reddit Communities Rail (xl+) */}
+        {/* Left Collapsible Veddit Communities Rail (xl+) */}
         <aside
           className={`sticky top-4 hidden h-[calc(100vh-140px)] shrink-0 flex-col justify-between overflow-y-auto rounded-lg border border-[#343536] bg-[#1A1A1B] p-2.5 transition-all xl:flex ${
             railCollapsed ? "w-[58px]" : "w-[235px]"
@@ -1319,7 +1319,7 @@ export function VedditView({
                 />
               )}
 
-              {/* Sort Bar + Subreddit Search */}
+              {/* Sort Bar + Community Search */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#343536] bg-[#1A1A1B] px-3 py-2 text-xs">
                 <div className="flex flex-wrap items-center gap-1">
                   {(
@@ -1561,7 +1561,7 @@ export function VedditView({
                           </div>
                         )}
 
-                        {/* Reddit Pill Action Bar */}
+                        {/* Veddit Pill Action Bar */}
                         <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                           <div
                             onClick={(e) => e.stopPropagation()}
@@ -1633,7 +1633,7 @@ export function VedditView({
             </>
           )}
 
-          {/* ================= DEDICATED FULL-PAGE REDDIT THREAD VIEW ================= */}
+          {/* ================= DEDICATED FULL-PAGE VEDDIT THREAD VIEW ================= */}
           {currentRoute.kind === "thread" && (
             <div className="space-y-3">
               <div className="flex items-center gap-3 rounded-lg border border-[#343536] bg-[#1A1A1B] px-3 py-2">
@@ -1974,7 +1974,7 @@ export function VedditView({
             </div>
           )}
 
-          {/* ================= 100% IN-UNIVERSE REDDIT USER PROFILE PAGE ================= */}
+          {/* ================= 100% IN-UNIVERSE VEDDIT USER PROFILE PAGE ================= */}
           {currentRoute.kind === "profile" && (
             <div className="space-y-3">
               <div className="flex items-center gap-3 rounded-lg border border-[#343536] bg-[#1A1A1B] px-3 py-2">
