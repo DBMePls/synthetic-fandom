@@ -185,7 +185,7 @@ async def generate_single_node(
             media_desc=media_desc,
             tags=tags,
             quoted_node_id=brokered.quoted_node_id,
-            quoted_platform_id=None,
+            quoted_platform_id=brokered.quoted_platform_id,
             is_megathread=False,
         ),
         metrics=ContentNodeMetrics(),

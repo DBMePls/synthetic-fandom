@@ -16,6 +16,7 @@ from backend.core.db import Database
 from backend.core.models import (
     Chapter,
     ContentNode,
+    FandomEra,
     LengthBand,
     NodeType,
     Project,
@@ -142,6 +143,7 @@ class BrokeredPrompt:
     target_node_id: str | None = None
     target_root_id: str | None = None
     quoted_node_id: str | None = None
+    quoted_platform_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +471,86 @@ def build_zeitgeist_context(
             )
         )
 
+    if zeitgeist.known_figures:
+        fig_bits = [
+            f"@{f.handle.lstrip('@')}" + (f" ({f.note})" if f.note.strip() else "")
+            for f in zeitgeist.known_figures
+        ]
+        lines.append("Notable community regulars: " + "; ".join(fig_bits))
+
     return "\n".join(lines)
+
+
+def _parse_era_end_chapter(chapter_range: str) -> int | None:
+    nums = [int(m) for m in re.findall(r"\d+", chapter_range)]
+    return nums[-1] if nums else None
+
+
+def build_eras_context(
+    user: User,
+    eras: Sequence[FandomEra],
+    *,
+    current_chapter_num: int,
+) -> str:
+    """Format compact fandom_eras tombstones with lived-vs-secondhand framing & behind wall."""
+    if not eras:
+        return ""
+    rs = user.reading_state
+    is_behind = (
+        rs is not None
+        and rs.status == "behind"
+        and rs.last_chapter_read < current_chapter_num
+    )
+    max_ch = rs.last_chapter_read if is_behind else None
+
+    lines: list[str] = []
+    for era in eras:
+        end_ch = _parse_era_end_chapter(era.chapter_range)
+        if max_ch is not None and (end_ch is None or end_ch > max_ch):
+            continue
+        lived = end_ch is not None and end_ch >= user.joined_chapter
+        framing = "lived through" if lived else "before you joined; secondhand history"
+        lines.append(
+            f"  - Era {era.era_index}: {era.title} ({era.chapter_range}, {era.sim_day_range}) "
+            f"[{framing}]: {era.summary}"
+        )
+    if not lines:
+        return ""
+    return "Past community eras:\n" + "\n".join(lines)
+
+
+def build_relationships_context(
+    relationships: Sequence[UserRelationship],
+    handle_by_id: Mapping[str, str] | None = None,
+    *,
+    target_author_ids: Sequence[str] = (),
+) -> str:
+    """Format sparse Top-6 directed relationships for prompt injection."""
+    if not relationships:
+        return ""
+    target_set = set(target_author_ids)
+    ordered = sorted(
+        relationships,
+        key=lambda r: (
+            0 if r.user_b_id in target_set else 1,
+            -r.interaction_count,
+            -abs(r.affinity),
+            -r.last_sim_day,
+        ),
+    )[:6]
+    lines: list[str] = []
+    for rel in ordered:
+        raw_handle = (
+            handle_by_id.get(rel.user_b_id, rel.user_b_id)
+            if handle_by_id is not None
+            else rel.user_b_id
+        )
+        handle = raw_handle.lstrip("@")
+        note = rel.memory_note.strip() or "recurring interaction"
+        lines.append(
+            f"  - @{handle} (affinity {rel.affinity:+.2f}, interactions {rel.interaction_count}): {note}"
+        )
+    return "Your notable community ties:\n" + "\n".join(lines)
 
 
 def build_self_memory_context(
@@ -755,6 +836,10 @@ def build_agent_prompt(
     intra_tick_own_nodes: Sequence[ContentNode] = (),
     target_node: ContentNode | None = None,
     quoted_node: ContentNode | None = None,
+    quoted_platform_id: str | None = None,
+    relationships: Sequence[UserRelationship] = (),
+    handle_by_id: Mapping[str, str] | None = None,
+    eras: Sequence[FandomEra] = (),
     outsider_bleed_exposed: bool = False,
 ) -> BrokeredPrompt:
     """Assemble the complete system instruction and situational prompt for one agent turn."""
@@ -836,6 +921,25 @@ def build_agent_prompt(
     if zg_text:
         prompt_parts.append(zg_text)
 
+    # Compact fandom_eras chronicle (lived vs secondhand, behind-walled)
+    eras_text = build_eras_context(
+        user, eras, current_chapter_num=current_chapter_num
+    )
+    if eras_text:
+        prompt_parts.append(eras_text)
+
+    # Sparse Top-6 directed relationships
+    target_authors: list[str] = []
+    if target_node is not None:
+        target_authors.append(target_node.author_id)
+    if quoted_node is not None:
+        target_authors.append(quoted_node.author_id)
+    rel_text = build_relationships_context(
+        relationships, handle_by_id, target_author_ids=target_authors
+    )
+    if rel_text:
+        prompt_parts.append(rel_text)
+
     # Cross-tick + intra-tick self-memory
     self_mem = build_self_memory_context(
         db,
@@ -874,8 +978,13 @@ def build_agent_prompt(
             "Respond strictly to the target peer's claim or tone above rather than re-summarizing or reviewing the whole chapter."
         )
     elif quoted_node is not None:
+        origin_note = (
+            f" from another platform ({quoted_platform_id})"
+            if quoted_platform_id and quoted_platform_id != cartridge.platform_id
+            else ""
+        )
         prompt_parts.append(
-            f'Quoted post ({quoted_node.node_type}, status={quoted_node.status}): '
+            f'Quoted post{origin_note} ({quoted_node.node_type}, status={quoted_node.status}): '
             f'"{mask_node_body(quoted_node)}"\n'
             "React directly to this quoted post in your own voice."
         )
@@ -901,4 +1010,5 @@ def build_agent_prompt(
         target_node_id=target_node.id if target_node is not None else None,
         target_root_id=target_node.root_id if target_node is not None else None,
         quoted_node_id=quoted_node.id if quoted_node is not None else None,
+        quoted_platform_id=quoted_platform_id,
     )

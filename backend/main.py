@@ -121,6 +121,7 @@ def create_app(
             "spaces": [s.model_dump() for s in database.list_spaces(project_id)],
             "chapters": [c.model_dump() for c in database.list_chapters(project_id)],
             "zeitgeist": zg.model_dump() if zg is not None else None,
+            "eras": [e.model_dump() for e in database.list_eras(project_id)],
             "ticks": [t.model_dump() for t in database.list_ticks(project_id)],
         }
 
@@ -270,6 +271,24 @@ def create_app(
         if zg is None:
             raise HTTPException(status_code=404, detail="Zeitgeist not found")
         return zg.model_dump()
+
+    @fastapi_app.get("/api/projects/{project_id}/eras")
+    def list_eras(project_id: str) -> list[dict[str, Any]]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        return [e.model_dump() for e in database.list_eras(project_id)]
+
+    @fastapi_app.get("/api/projects/{project_id}/relationships")
+    def list_relationships(
+        project_id: str,
+        user_id: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        rels = database.list_project_relationships(project_id, user_id=user_id)
+        return [r.model_dump() for r in rels]
 
     return fastapi_app
 

@@ -10,11 +10,14 @@ from backend.core.models import (
     ChapterMetrics,
     ContentNode,
     ContentNodeMetrics,
+    KnownFigure,
     ProjectDynamics,
     ReadingState,
     ScalePreset,
+    Space,
     StorySignals,
     User,
+    UserRelationship,
 )
 from backend.platforms.base import PlatformCartridge
 
@@ -500,15 +503,42 @@ def initialize_newcomer_reading_state(
 def compute_thread_friction(
     thread_nodes: Sequence[ContentNode],
     author_frictions: Mapping[str, float],
+    *,
+    relationships: Sequence[UserRelationship] = (),
 ) -> float:
-    """Compute deterministic thread friction in [0.0, 1.0] from agent friction & reply intensity."""
+    """Compute deterministic thread friction in [0.0, 1.0] from agent friction, rivalry & intensity."""
     if not thread_nodes:
         return 0.0
     frictions = [author_frictions.get(n.author_id, 0.5) for n in thread_nodes]
     mean_friction = sum(frictions) / len(frictions)
+
+    # Negative directed relationship affinity between distinct thread participants
+    participants = {n.author_id for n in thread_nodes}
+    neg_affinities = [
+        abs(rel.affinity)
+        for rel in relationships
+        if rel.affinity < 0.0
+        and rel.user_a_id in participants
+        and rel.user_b_id in participants
+        and rel.user_a_id != rel.user_b_id
+    ]
+    rivalry_score = (
+        min(1.0, sum(neg_affinities) / max(1, len(neg_affinities)))
+        if neg_affinities
+        else 0.0
+    )
+
     reply_count = max(0, len(thread_nodes) - 1)
-    intensity = min(1.0, reply_count / 8.0)
-    return round(_clamp(0.60 * mean_friction + 0.40 * intensity), 4)
+    quote_count = sum(1 for n in thread_nodes if n.payload.quoted_node_id is not None)
+    root_likes = max(1, thread_nodes[0].metrics.likes)
+    ratio_intensity = min(1.0, (reply_count + quote_count) / max(4.0, root_likes * 0.5))
+    volume_intensity = min(1.0, (reply_count + quote_count) / 8.0)
+    intensity = max(volume_intensity, ratio_intensity * 0.85)
+
+    return round(
+        _clamp(0.45 * mean_friction + 0.25 * rivalry_score + 0.30 * intensity),
+        4,
+    )
 
 
 def compute_pass1_metrics(
@@ -581,6 +611,7 @@ def compute_pass2_metrics(
     author_frictions: Mapping[str, float],
     cartridges: Mapping[str, PlatformCartridge],
     external_quote_counts: Mapping[str, int] | None = None,
+    relationships: Sequence[UserRelationship] = (),
     rng: random.Random | None = None,
 ) -> dict[str, ContentNodeMetrics]:
     """Metric Pass 2: recalculate metrics from actual Wave 2-3 reply/quote volume & friction."""
@@ -604,7 +635,9 @@ def compute_pass2_metrics(
             quote_counts[node.payload.quoted_node_id] += 1
 
     thread_friction_by_root = {
-        rid: compute_thread_friction(group, author_frictions)
+        rid: compute_thread_friction(
+            group, author_frictions, relationships=relationships
+        )
         for rid, group in thread_groups.items()
     }
 
@@ -719,3 +752,190 @@ def compute_reputation_updates(
         decayed = max(0.0, u.reputation_score * decay_factor)
         updated[u.id] = round(decayed + gains.get(u.id, 0.0), 4)
     return updated
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Known Figures, Space Moderation & Mod Trigger Evaluation
+# ---------------------------------------------------------------------------
+
+
+def select_known_figures(
+    sim_users: Sequence[User],
+    *,
+    top_k: int = 5,
+    min_reputation: float = 1.5,
+) -> list[KnownFigure]:
+    """Promote top non-dormant sim users by reputation_score as known_figures candidates."""
+    eligible = [
+        u
+        for u in sim_users
+        if u.account_role == "sim"
+        and not u.is_dormant
+        and u.reputation_score >= min_reputation
+    ]
+    eligible.sort(key=lambda u: (-u.reputation_score, u.handle))
+    return [
+        KnownFigure(user_id=u.id, handle=u.handle, note="")
+        for u in eligible[: max(0, top_k)]
+    ]
+
+
+def assign_space_moderators(
+    active_sim_users: Sequence[User],
+    spaces: Sequence[Space],
+    cartridges: Mapping[str, PlatformCartridge],
+    *,
+    mods_per_space: int = 2,
+) -> dict[str, list[str]]:
+    """Ensure every active moderation-capable space has 1-2 active non-dormant sim moderators.
+
+    Returns a mapping of `user_id -> updated is_mod_spaces` for users whose assignments changed.
+    """
+    sim_active = [
+        u for u in active_sim_users if u.account_role == "sim" and not u.is_dormant
+    ]
+    sim_by_id = {u.id: u for u in sim_active}
+    desired_mod_spaces: dict[str, set[str]] = {
+        u.id: set(u.is_mod_spaces) for u in sim_active
+    }
+
+    active_mod_space_ids = {
+        s.space_id
+        for s in spaces
+        if s.is_active
+        and s.platform_id in cartridges
+        and cartridges[s.platform_id].supports_moderation
+    }
+
+    # Prune references to inactive or non-moderation spaces
+    for uid in list(desired_mod_spaces):
+        desired_mod_spaces[uid] &= active_mod_space_ids
+
+    for space in spaces:
+        if not space.is_active:
+            continue
+        cartridge = cartridges.get(space.platform_id)
+        if cartridge is None or not cartridge.supports_moderation:
+            continue
+
+        current_mods = [
+            uid
+            for uid, sp_set in desired_mod_spaces.items()
+            if space.space_id in sp_set
+        ]
+        if len(current_mods) >= mods_per_space:
+            continue
+
+        needed = mods_per_space - len(current_mods)
+        current_mod_set = set(current_mods)
+
+        # Prefer active sim users already in this space, else active on this platform
+        space_members = [
+            u
+            for u in sim_active
+            if u.id not in current_mod_set and space.space_id in u.active_spaces
+        ]
+        platform_members = [
+            u
+            for u in sim_active
+            if u.id not in current_mod_set
+            and space.space_id not in u.active_spaces
+            and space.platform_id in u.active_platforms
+        ]
+
+        def _mod_suitability(u: User) -> tuple[float, str]:
+            friction = u.temperament.friction if u.temperament is not None else 0.5
+            score = u.reputation_score + 1.5 * u.activity_drive - 0.8 * friction
+            return (-score, u.handle)
+
+        space_members.sort(key=_mod_suitability)
+        platform_members.sort(key=_mod_suitability)
+        candidates = [*space_members, *platform_members]
+
+        for chosen in candidates[:needed]:
+            desired_mod_spaces[chosen.id].add(space.space_id)
+
+    changes: dict[str, list[str]] = {}
+    for uid, new_set in desired_mod_spaces.items():
+        new_list = sorted(new_set)
+        if new_list != sorted(sim_by_id[uid].is_mod_spaces):
+            changes[uid] = new_list
+    return changes
+
+
+@dataclass
+class ModTriggerCandidate:
+    root_id: str
+    platform_id: str
+    space_id: str
+    friction: float
+    remove_node_id: str | None = None
+
+
+def evaluate_moderation_candidates(
+    tick_nodes: Sequence[ContentNode],
+    *,
+    cartridges: Mapping[str, PlatformCartridge],
+    author_frictions: Mapping[str, float],
+    relationships: Sequence[UserRelationship] = (),
+) -> list[ModTriggerCandidate]:
+    """Identify active threads on moderation-capable platforms that exceed mod_trigger_threshold."""
+    thread_groups: dict[str, list[ContentNode]] = defaultdict(list)
+    for node in tick_nodes:
+        thread_groups[node.root_id].append(node)
+
+    candidates: list[ModTriggerCandidate] = []
+    for root_id, group in thread_groups.items():
+        root = next((n for n in group if n.id == root_id), None)
+        if root is None or root.status != "active":
+            continue
+        cartridge = cartridges.get(root.platform_id)
+        if (
+            cartridge is None
+            or not cartridge.supports_moderation
+            or not cartridge.mod_trigger_threshold
+        ):
+            continue
+        min_replies = int(cartridge.mod_trigger_threshold.get("min_replies", 3))
+        min_friction = float(cartridge.mod_trigger_threshold.get("min_friction", 0.75))
+        reply_count = sum(1 for n in group if n.id != root_id)
+        if reply_count < min_replies:
+            continue
+
+        friction = compute_thread_friction(
+            group, author_frictions, relationships=relationships
+        )
+        if friction < min_friction:
+            continue
+
+        remove_node_id: str | None = None
+        if friction >= 0.85:
+            child_candidates = [
+                n
+                for n in group
+                if n.id != root_id
+                and n.status == "active"
+                and n.node_type != "mod_notice"
+                and not n.payload.is_megathread
+            ]
+            if child_candidates:
+                child_candidates.sort(
+                    key=lambda n: (
+                        -author_frictions.get(n.author_id, 0.5),
+                        n.id,
+                    )
+                )
+                remove_node_id = child_candidates[0].id
+
+        candidates.append(
+            ModTriggerCandidate(
+                root_id=root.id,
+                platform_id=root.platform_id,
+                space_id=root.space_id,
+                friction=friction,
+                remove_node_id=remove_node_id,
+            )
+        )
+
+    candidates.sort(key=lambda c: (-c.friction, c.root_id))
+    return candidates

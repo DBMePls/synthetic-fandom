@@ -962,6 +962,22 @@ class Database:
             ).fetchall()
             return [self._row_to_relationship(r) for r in rows]
 
+    def list_project_relationships(
+        self, project_id: str, *, user_id: str | None = None
+    ) -> list[UserRelationship]:
+        if user_id is not None:
+            return self.list_relationships_for_user(project_id, user_id)
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM user_relationships
+                WHERE project_id = ?
+                ORDER BY interaction_count DESC, ABS(affinity) DESC, last_sim_day DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_relationship(r) for r in rows]
+
     def prune_relationships_for_user(
         self, project_id: str, user_a_id: str, *, limit: int = 6
     ) -> int:

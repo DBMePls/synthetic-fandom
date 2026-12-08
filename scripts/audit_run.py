@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from backend.core.db import Database
 from backend.core.models import CANONICAL_STAGES
+from backend.platforms.registry import get_registry
 
 
 def audit_project(db_path: Path, project_id: str | None = None) -> int:
@@ -208,6 +209,71 @@ def audit_project(db_path: Path, project_id: str | None = None) -> int:
             f"provider_error_skips={total_provider_errors}, cache_notes={cache_check_notes or 'ok'}",
         )
     )
+
+    # 8. Phase 2 invariants: relationships Top-6, root-only locked, active mods on moderation spaces
+    rels = db.list_project_relationships(project.id)
+    rel_counts: Counter[str] = Counter(r.user_a_id for r in rels)
+    over_cap = {uid: cnt for uid, cnt in rel_counts.items() if cnt > 6}
+    self_rels = [r for r in rels if r.user_a_id == r.user_b_id]
+    non_sim_a = [
+        r.user_a_id
+        for r in rels
+        if r.user_a_id not in sim_by_id
+    ]
+    checks.append(
+        (
+            "Relationships Top-6 cap & directed sim invariants",
+            not over_cap and not self_rels and not non_sim_a,
+            f"total={len(rels)}, over_cap={over_cap or 'none'}, self_rels={len(self_rels)}",
+        )
+    )
+
+    bad_locks = [
+        n.id
+        for n in nodes
+        if n.status == "locked" and (n.id != n.root_id or n.parent_id is not None)
+    ]
+    checks.append(
+        (
+            "Root-only locked status invariant",
+            not bad_locks,
+            f"locked_roots={sum(1 for n in nodes if n.status == 'locked')}, non_root_locks={bad_locks or 'none'}",
+        )
+    )
+
+    registry = get_registry()
+    active_sims = [u for u in sim_users if not u.is_dormant]
+    unmodded_spaces: list[str] = []
+    for sp in spaces:
+        cart = registry.get(sp.platform_id)
+        if cart.supports_moderation:
+            has_mod = any(sp.space_id in u.is_mod_spaces for u in active_sims)
+            if not has_mod and active_sims:
+                unmodded_spaces.append(sp.space_id)
+    checks.append(
+        (
+            "Active moderation-capable spaces have active sim moderators",
+            not unmodded_spaces,
+            f"unmodded={unmodded_spaces or 'none'}",
+        )
+    )
+
+    eras = db.list_eras(project.id)
+    splinters = [s for s in spaces if not s.is_default]
+    cross_refs = [
+        n
+        for n in nodes
+        if n.payload.quoted_platform_id is not None
+        and n.payload.quoted_platform_id != n.platform_id
+    ]
+    kf_count = len(zg_rec.state.known_figures) if zg_rec else 0
+    print("--- Phase 2 Community Summary ---")
+    print(
+        f"  known_figures={kf_count} | relationships={len(rels)} | eras={len(eras)} | "
+        f"splinter_spaces={len(splinters)} | locked_threads={sum(1 for n in nodes if n.status == 'locked')} | "
+        f"cross_platform_refs={len(cross_refs)}"
+    )
+    print()
 
     print("--- Audit Results ---")
     all_passed = True

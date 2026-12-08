@@ -26,13 +26,16 @@ from backend.agents.spawner import spawn_user_cohort
 from backend.core.db import Database
 from backend.core.dynamics import (
     ParticipationBudget,
+    assign_space_moderators,
     compute_participation_budget,
     compute_pass1_metrics,
     compute_pass2_metrics,
     compute_reputation_updates,
     compute_thread_friction,
+    evaluate_moderation_candidates,
     evolve_reading_states,
     manage_active_cast,
+    select_known_figures,
     update_project_dynamics,
 )
 from backend.core.models import (
@@ -41,12 +44,14 @@ from backend.core.models import (
     ContentNode,
     ContentNodeMetrics,
     ContentNodePayload,
+    NodeStatus,
     NodeType,
     Project,
     SimulationTick,
     Space,
     TickMetadata,
     User,
+    UserRelationship,
     ZeitgeistState,
 )
 from backend.core.signals import build_cadence_trend, extract_chapter_signals
@@ -512,6 +517,12 @@ class SimulationEngine:
                         rng=self.rng,
                     )
 
+                    mod_changes = assign_space_moderators(
+                        [*active_after_cast, *spawned_users],
+                        spaces,
+                        cartridges,
+                    )
+
                     budget_dict = {
                         "total_participants": budget.total_participants,
                         "wave_1_count": budget.wave_1_count,
@@ -569,6 +580,14 @@ class SimulationEngine:
                             )
                         for new_u in spawned_users:
                             self.db._insert_user_conn(conn, new_u)
+                        for uid, mod_spaces in mod_changes.items():
+                            conn.execute(
+                                """
+                                UPDATE users SET is_mod_spaces_json = ?
+                                WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                                """,
+                                (json.dumps(mod_spaces), uid, project.id),
+                            )
                         conn.execute(
                             """
                             UPDATE simulation_ticks
@@ -588,6 +607,13 @@ class SimulationEngine:
                 spaces_by_id = {s.space_id: s for s in spaces}
                 zeitgeist_rec = self.db.get_zeitgeist(project.id)
                 zeitgeist = zeitgeist_rec.state if zeitgeist_rec else ZeitgeistState()
+                eras = self.db.list_eras(project.id)
+                all_users_for_handles = self.db.list_users(project.id)
+                handle_by_id = {u.id: u.handle for u in all_users_for_handles}
+                all_relationships = self.db.list_project_relationships(project.id)
+                rels_by_user: dict[str, list[UserRelationship]] = defaultdict(list)
+                for rel in all_relationships:
+                    rels_by_user[rel.user_a_id].append(rel)
                 checkpoint_k: int | None = tick.metadata.cache_stats.get("checkpoint_k")
                 saved_budget = tick.metadata.cache_stats.get("budget")
                 if isinstance(saved_budget, dict):
@@ -654,6 +680,17 @@ class SimulationEngine:
                             )
                             if not has_members:
                                 continue
+                            space_mods = sorted(
+                                [
+                                    u
+                                    for u in active_sim_users
+                                    if sp.space_id in u.is_mod_spaces
+                                ],
+                                key=lambda u: u.handle,
+                            )
+                            mega_author_id = (
+                                space_mods[0].id if space_mods else system_user.id
+                            )
                             nid = uuid.uuid4().hex
                             title_str = cart.megathread_title_template.format(
                                 chapter_num=chapter_num, title=latest_chapter.title
@@ -667,7 +704,7 @@ class SimulationEngine:
                                     parent_id=None,
                                     root_id=nid,
                                     node_type="thread",
-                                    author_id=system_user.id,
+                                    author_id=mega_author_id,
                                     tick_id=tick.id,
                                     stage="megathread",
                                     sim_day=mega_day,
@@ -753,6 +790,9 @@ class SimulationEngine:
                                     cadence_trend=tick.metadata.cadence_trend,
                                     has_author_note=bool(latest_chapter.author_note.strip()),
                                     target_node=target_node,
+                                    relationships=rels_by_user.get(u.id, ()),
+                                    handle_by_id=handle_by_id,
+                                    eras=eras,
                                 )
                             )
                         w1a_day, w1a_ts = _stage_schedule(
@@ -846,6 +886,9 @@ class SimulationEngine:
                                 wave_1a_snippets=snippets,
                                 overused_openers=openers_w1a,
                                 target_node=target_node,
+                                relationships=rels_by_user.get(u.id, ()),
+                                handle_by_id=handle_by_id,
+                                eras=eras,
                             )
                         )
                     w1b_day, w1b_ts = _stage_schedule(
@@ -913,6 +956,7 @@ class SimulationEngine:
                             all_project_nodes,
                             nodes_by_id=nodes_by_id,
                             author_reputations=rep_map,
+                            relationships=rels_by_user.get(u.id, ()),
                             action_type=action,
                             current_chapter_num=chapter_num,
                             tick_chapter_map=tick_chapter_map,
@@ -971,6 +1015,9 @@ class SimulationEngine:
                                 intra_tick_own_nodes=own_intra,
                                 target_node=target_node,
                                 quoted_node=quoted_node,
+                                relationships=rels_by_user.get(u.id, ()),
+                                handle_by_id=handle_by_id,
+                                eras=eras,
                                 outsider_bleed_exposed=bleed_exposed,
                             )
                         )
@@ -1012,7 +1059,9 @@ class SimulationEngine:
                     for n in tick_nodes:
                         threads_by_root[n.root_id].append(n)
                     root_friction = {
-                        rid: compute_thread_friction(grp, friction_map)
+                        rid: compute_thread_friction(
+                            grp, friction_map, relationships=all_relationships
+                        )
                         for rid, grp in threads_by_root.items()
                     }
 
@@ -1079,6 +1128,9 @@ class SimulationEngine:
                                 intra_tick_own_nodes=own_intra,
                                 target_node=reply_node if w2b_type == "reply" else None,
                                 quoted_node=reply_node if w2b_type == "quote" else None,
+                                relationships=rels_by_user.get(orig_author.id, ()),
+                                handle_by_id=handle_by_id,
+                                eras=eras,
                             )
                         )
 
@@ -1152,6 +1204,9 @@ class SimulationEngine:
                                     intra_tick_own_nodes=own_intra,
                                     target_node=target if w2b_type == "reply" else None,
                                     quoted_node=target if w2b_type == "quote" else None,
+                                    relationships=rels_by_user.get(u.id, ()),
+                                    handle_by_id=handle_by_id,
+                                    eras=eras,
                                 )
                             )
 
@@ -1179,7 +1234,7 @@ class SimulationEngine:
                 # are story-detached) so cache billing stops early and TickMetadata records final evictions.
                 await session.evict_all()
 
-                # 8. Stage 'mod_action' (Phase 1 moderation no-op + Metric Pass 2 atomic commit)
+                # 8. Stage 'mod_action' (Cartridge-gated moderation + Metric Pass 2 atomic commit)
                 if _should_run("mod_action"):
                     current_stage = "mod_action"
                     tick_nodes = self.db.list_content_nodes(project.id, tick_id=tick.id)
@@ -1188,19 +1243,83 @@ class SimulationEngine:
                         u.id: (u.temperament.friction if u.temperament else 0.5)
                         for u in active_sim_users
                     }
-                    pass2_metrics = compute_pass2_metrics(
+                    mod_candidates = evaluate_moderation_candidates(
                         tick_nodes,
+                        cartridges=cartridges,
+                        author_frictions=friction_map,
+                        relationships=all_relationships,
+                    )
+                    mod_nodes: list[ContentNode] = []
+                    status_updates: dict[str, NodeStatus] = {}
+                    if mod_candidates:
+                        mod_day, mod_ts_list = _stage_schedule(
+                            "wave_2b",
+                            len(mod_candidates),
+                            start_sim_day=tick.start_sim_day,
+                            advance_clock=advance_clock,
+                            anchor_minute=anchor_minute,
+                        )
+                        for idx, cand in enumerate(mod_candidates):
+                            space_mods = sorted(
+                                [
+                                    u
+                                    for u in active_sim_users
+                                    if cand.space_id in u.is_mod_spaces
+                                ],
+                                key=lambda u: u.handle,
+                            )
+                            if not space_mods:
+                                continue
+                            mod_user = space_mods[0]
+                            notice_body = (
+                                "This thread has been locked and a reply removed by space moderators due to escalating conflict."
+                                if cand.remove_node_id is not None
+                                else "This thread has been locked by space moderators due to escalating conflict."
+                            )
+                            mod_nodes.append(
+                                ContentNode(
+                                    id=uuid.uuid4().hex,
+                                    project_id=project.id,
+                                    platform_id=cand.platform_id,
+                                    space_id=cand.space_id,
+                                    parent_id=cand.root_id,
+                                    root_id=cand.root_id,
+                                    node_type="mod_notice",
+                                    author_id=mod_user.id,
+                                    tick_id=tick.id,
+                                    stage="mod_action",
+                                    sim_day=mod_day,
+                                    sim_timestamp=mod_ts_list[idx],
+                                    payload=ContentNodePayload(
+                                        body=notice_body,
+                                        tags=["moderation"],
+                                    ),
+                                    metrics=ContentNodeMetrics(),
+                                    status="active",
+                                )
+                            )
+                            status_updates[cand.root_id] = "locked"
+                            if cand.remove_node_id is not None:
+                                status_updates[cand.remove_node_id] = "removed"
+
+                    pass2_metrics = compute_pass2_metrics(
+                        [*tick_nodes, *mod_nodes],
                         dynamics=project.dynamics,
                         author_reputations=rep_map,
                         author_frictions=friction_map,
                         cartridges=cartridges,
+                        relationships=all_relationships,
                         rng=self.rng,
                     )
                     self.db.commit_stage_nodes(
-                        tick.id, "mod_action", [], metric_updates=pass2_metrics
+                        tick.id,
+                        "mod_action",
+                        mod_nodes,
+                        metric_updates=pass2_metrics,
+                        status_updates=status_updates or None,
                     )
 
-                # 9. Stage 'wave_3' (Story-Detached Meta, Fanwork & Unlinked Reactions + Pass 2)
+                # 9. Stage 'wave_3' (Story-Detached Meta, Fanwork & Cross-Platform Refs + Pass 2)
                 if _should_run("wave_3"):
                     current_stage = "wave_3"
                     tick_nodes = self.db.list_content_nodes(project.id, tick_id=tick.id)
@@ -1217,32 +1336,63 @@ class SimulationEngine:
                         if picked is None:
                             continue
                         cart, sp = picked
-                        # Phase 1: keep Wave 3 standalone/fanwork/same-platform quote (no cross-platform refs)
                         allowed_w3: list[NodeType] = [
                             nt
                             for nt in cart.allowed_node_types
                             if nt in ("post", "thread", "fanwork", "quote")
                         ]
-                        ntype = sample_node_type_for_wave(
-                            u, cart, "wave_3", allowed_override=allowed_w3, rng=self.rng
-                        )
                         quoted_node: ContentNode | None = None
-                        if ntype == "quote":
-                            same_plat = [
+                        quoted_platform_id: str | None = None
+
+                        # Cross-platform Wave 3 reference when cartridge supports it
+                        cross_candidates = (
+                            [
                                 n
                                 for n in tick_nodes
-                                if n.platform_id == cart.platform_id
-                                and n.space_id == sp.space_id
+                                if n.platform_id != cart.platform_id
                                 and n.author_id != u.id
                                 and n.status != "removed"
+                                and n.node_type != "mod_notice"
                             ]
-                            if same_plat:
-                                quoted_node = self.rng.choice(same_plat)
-                            else:
-                                ntype = next(
-                                    (nt for nt in allowed_w3 if nt != "quote"),
-                                    allowed_w3[0],
-                                )
+                            if (
+                                cart.cross_platform_reference_support
+                                and cart.cross_platform_ref_node_type is not None
+                            )
+                            else []
+                        )
+                        if cross_candidates and self.rng.random() < 0.45:
+                            cross_candidates.sort(
+                                key=lambda n: (
+                                    1 if n.status == "locked" else 0,
+                                    n.metrics.likes + n.metrics.replies_count * 2,
+                                ),
+                                reverse=True,
+                            )
+                            top_pool = cross_candidates[: min(5, len(cross_candidates))]
+                            quoted_node = self.rng.choice(top_pool)
+                            quoted_platform_id = quoted_node.platform_id
+                            ntype = cart.cross_platform_ref_node_type
+                            assert ntype is not None
+                        else:
+                            ntype = sample_node_type_for_wave(
+                                u, cart, "wave_3", allowed_override=allowed_w3, rng=self.rng
+                            )
+                            if ntype == "quote":
+                                same_plat = [
+                                    n
+                                    for n in tick_nodes
+                                    if n.platform_id == cart.platform_id
+                                    and n.space_id == sp.space_id
+                                    and n.author_id != u.id
+                                    and n.status != "removed"
+                                ]
+                                if same_plat:
+                                    quoted_node = self.rng.choice(same_plat)
+                                else:
+                                    ntype = next(
+                                        (nt for nt in allowed_w3 if nt != "quote"),
+                                        allowed_w3[0],
+                                    )
                         access = resolve_story_access(
                             u,
                             current_chapter_num=chapter_num,
@@ -1274,6 +1424,10 @@ class SimulationEngine:
                                 register=reg,
                                 intra_tick_own_nodes=own_intra,
                                 quoted_node=quoted_node,
+                                quoted_platform_id=quoted_platform_id,
+                                relationships=rels_by_user.get(u.id, ()),
+                                handle_by_id=handle_by_id,
+                                eras=eras,
                             )
                         )
                     w3_day, w3_ts = _stage_schedule(
@@ -1305,6 +1459,7 @@ class SimulationEngine:
                         author_reputations=rep_map,
                         author_frictions=friction_map,
                         cartridges=cartridges,
+                        relationships=all_relationships,
                         rng=self.rng,
                     )
                     self.db.commit_stage_nodes(
@@ -1339,12 +1494,18 @@ class SimulationEngine:
                     current_stage = "aftermath"
                     refreshed_tick = self.db.get_tick(tick.id)
                     assert refreshed_tick is not None
+                    active_sim_after_rep = self.db.list_sim_users(
+                        project.id, active_only=True
+                    )
+                    known_fig_candidates = select_known_figures(active_sim_after_rep)
                     aftermath_res = await run_aftermath(
                         self.db,
                         self.router,
                         project=project,
                         tick=refreshed_tick,
                         current_chapter_num=chapter_num,
+                        cartridges=cartridges,
+                        known_figure_candidates=known_fig_candidates,
                         tracker=tracker,
                     )
                     telemetry = tracker.to_tick_metadata_fields()
@@ -1366,7 +1527,50 @@ class SimulationEngine:
                         }
                     )
 
+                    sim_by_id_after = {u.id: u for u in active_sim_after_rep}
+                    space_merge_uids = set(
+                        aftermath_res.founder_space_assignments.keys()
+                    ) | set(aftermath_res.voluntary_space_joins.keys())
+
                     with self.db.transaction() as conn:
+                        for splinter in aftermath_res.new_splinter_spaces:
+                            conn.execute(
+                                """
+                                INSERT INTO spaces (
+                                    project_id, space_id, platform_id, display_name,
+                                    is_default, is_active, local_culture_note, created_sim_day
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    splinter.project_id,
+                                    splinter.space_id,
+                                    splinter.platform_id,
+                                    splinter.display_name,
+                                    int(splinter.is_default),
+                                    int(splinter.is_active),
+                                    splinter.local_culture_note,
+                                    splinter.created_sim_day,
+                                ),
+                            )
+                        if aftermath_res.new_era is not None:
+                            era = aftermath_res.new_era
+                            conn.execute(
+                                """
+                                INSERT INTO fandom_eras (
+                                    id, project_id, era_index, title,
+                                    chapter_range, sim_day_range, summary
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    era.id,
+                                    era.project_id,
+                                    era.era_index,
+                                    era.title,
+                                    era.chapter_range,
+                                    era.sim_day_range,
+                                    era.summary,
+                                ),
+                            )
                         conn.execute(
                             """
                             INSERT INTO zeitgeist_state (project_id, updated_sim_day, state_json)
@@ -1413,6 +1617,72 @@ class SimulationEngine:
                                     WHERE id = ? AND project_id = ? AND account_role = 'sim'
                                     """,
                                     (fields["reading_state"].model_dump_json(), uid, project.id),
+                                )
+                        # Safeguard #1: deduplicated ordered union of existing + founder + voluntary spaces
+                        for uid in space_merge_uids:
+                            existing_u = sim_by_id_after.get(uid)
+                            if existing_u is None:
+                                continue
+                            merged_spaces = list(
+                                dict.fromkeys(
+                                    [
+                                        *existing_u.active_spaces,
+                                        *aftermath_res.founder_space_assignments.get(uid, ()),
+                                        *aftermath_res.voluntary_space_joins.get(uid, ()),
+                                    ]
+                                )
+                            )
+                            conn.execute(
+                                """
+                                UPDATE users SET active_spaces_json = ?
+                                WHERE id = ? AND project_id = ? AND account_role = 'sim'
+                                """,
+                                (json.dumps(merged_spaces), uid, project.id),
+                            )
+                        # Upsert sparse directed user_relationships + prune Top 6 per user_a_id
+                        touched_rel_users: set[str] = set()
+                        for rel in aftermath_res.relationship_updates:
+                            conn.execute(
+                                """
+                                INSERT INTO user_relationships (
+                                    project_id, user_a_id, user_b_id,
+                                    interaction_count, affinity, memory_note, last_sim_day
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(project_id, user_a_id, user_b_id) DO UPDATE SET
+                                    interaction_count = excluded.interaction_count,
+                                    affinity = excluded.affinity,
+                                    memory_note = excluded.memory_note,
+                                    last_sim_day = excluded.last_sim_day
+                                """,
+                                (
+                                    rel.project_id,
+                                    rel.user_a_id,
+                                    rel.user_b_id,
+                                    rel.interaction_count,
+                                    rel.affinity,
+                                    rel.memory_note,
+                                    rel.last_sim_day,
+                                ),
+                            )
+                            touched_rel_users.add(rel.user_a_id)
+                        for ua_id in touched_rel_users:
+                            rows = conn.execute(
+                                """
+                                SELECT user_b_id FROM user_relationships
+                                WHERE project_id = ? AND user_a_id = ?
+                                ORDER BY interaction_count DESC, ABS(affinity) DESC, last_sim_day DESC
+                                """,
+                                (project.id, ua_id),
+                            ).fetchall()
+                            to_drop = [r["user_b_id"] for r in rows[6:]]
+                            if to_drop:
+                                placeholders = ",".join("?" for _ in to_drop)
+                                conn.execute(
+                                    f"""
+                                    DELETE FROM user_relationships
+                                    WHERE project_id = ? AND user_a_id = ? AND user_b_id IN ({placeholders})
+                                    """,
+                                    [project.id, ua_id, *to_drop],
                                 )
                         for pending_tid in aftermath_res.swept_pending_tick_ids:
                             row = conn.execute(
