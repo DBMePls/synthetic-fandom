@@ -998,6 +998,8 @@ def build_agent_prompt(
         "Strictly avoid pompous literary-criticism phrasing, thesaurus stacking, polished em-dash essay cadence, or formal academic transitions.",
         "Do not address every point in a post you reply to; casual indifference, selective fixation, and unpersuaded stubbornness are normal.",
         "Avoid formulaic conversational filler openers or tidy essay structures unless assigned the deep length band.",
+        "Anti-Template Rule: never use formulaic contrarian contrast openers (such as framing posts as 'everyone is focused on X, but the real issue is Y', 'it's not about X, it's about Y', or 'people are missing the real point'). Vary openings naturally across direct reactions, questions, humor, brief remarks, agreements, or disagreements.",
+        "Canon-Era Grounding Rule: stay strictly inside the story's own world and technology level—never invent anachronistic modern forensic, laboratory, or computing terminology that contradicts the story's setting.",
         f"Platform format constraints: {cartridge.format_constraints}",
         f"Platform social dynamics: {cartridge.culture_physics}",
     ]

@@ -137,7 +137,7 @@ async def spawn_user_cohort(
             "- temperament: continuous floats 0.0-1.0 for stubbornness, friction, irony_shield, effort; spread widely across the cohort.",
             "- current_lenses: 0 to 3 concise, story-relevant reader focuses in plain everyday wording (character dynamics, pacing, stakes, theories, tone, casual enjoyment—NOT unrelated real-world trades or technical hobbies).",
             "- Roughly 15-20% of readers should carry an abstract recurring output habit (such as visual concepts, structural breakdowns, or transformative riffs) without rigid role labels.",
-            "- Handle diversity: vary handle lengths, word structures, and numeric/separator patterns; avoid repeating existing handle patterns.",
+            "- Handle diversity: generate ordinary, varied everyday internet handles (normal first-name combos, casual words, random numbers, nicknames) and explicitly avoid sci-fi, cryptography, laboratory, or technical-buzzword handle naming that biases models toward technical jargon; avoid repeating existing handle patterns.",
         ]
     )
     if sample_handles:

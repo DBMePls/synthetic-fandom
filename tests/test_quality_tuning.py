@@ -404,3 +404,26 @@ def test_chapter_drop_zero_wave2_orphan_roots_and_staggered_reactive_wave(tmp_pa
     assert cons_tick is not None
     after_calls = cons_tick.metadata.token_usage.get("total_calls", 0)
     assert after_calls > before_calls
+
+
+def test_bench_aliveness_live_cheap_token_cost_and_judge_fields(capsys: Any) -> None:
+    from scripts.bench_aliveness import _BenchmarkMockAdapter, run_live_cheap_benchmark
+
+    exit_code = asyncio.run(
+        run_live_cheap_benchmark(
+            num_chapters=1,
+            model_name="gemini-3.5-flash-lite",
+            judge_model="gemini-3.8-flash",
+            usd_to_try=38.0,
+            sim_adapter=_BenchmarkMockAdapter(),
+            judge_adapter=_BenchmarkMockAdapter(),
+        )
+    )
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "Tick Ch 1: in=" in out
+    assert "in=0," not in out
+    assert "Authenticity Judge (gemini-3.8-flash" in out
+    assert "Total Run Cost: $" in out
+    assert "$0.00000 USD" not in out
+    assert "Overall Live Verdict: [PASS]" in out

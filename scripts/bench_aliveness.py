@@ -166,6 +166,16 @@ class _BenchmarkMockAdapter:
                 "new_splinter_space": None,
                 "new_era": None,
             }
+        elif name == "_AuthenticityJudgeResult":
+            payload = {
+                "anti_ai_critic": 4,
+                "peer_engagement": 4,
+                "emergent_culture": 4,
+                "voice_diversity": 4,
+                "canon_grounding": 5,
+                "summary": "Natural community reactions grounded in the ledger mystery.",
+                "lowest_scoring_excerpts": [],
+            }
         else:
             is_fanwork = "compose a single fanwork" in prompt
             payload = {
@@ -419,9 +429,11 @@ async def run_live_cheap_benchmark(
     model_name: str,
     judge_model: str,
     usd_to_try: float,
+    sim_adapter: Any = None,
+    judge_adapter: Any = None,
 ) -> int:
     cfg = LLMRouterConfig.from_env()
-    if not cfg.gemini_api_key.strip():
+    if sim_adapter is None and not cfg.gemini_api_key.strip():
         print("ERROR: GEMINI_API_KEY is not set in environment / .env.")
         return 1
 
@@ -448,7 +460,7 @@ async def run_live_cheap_benchmark(
     with tempfile.TemporaryDirectory() as tmpdir:
         db = Database(Path(tmpdir) / "live_bench.db")
         db.init_schema()
-        sim_router = LLMRouter(sim_cfg)
+        sim_router = LLMRouter(sim_cfg, gemini_adapter=sim_adapter)
         engine = SimulationEngine(db, sim_router, rng=random.Random(101))
         proj = db.create_project("The Salt Ledger", "original", "niche")
 
@@ -462,9 +474,9 @@ async def run_live_cheap_benchmark(
                 days_since_last_chapter_override=3 if ch_i > 0 else None,
             )
             tu = tick.metadata.token_usage
-            in_tok = tu.get("input_tokens", 0)
+            in_tok = tu.get("prompt_tokens", 0)
             cached_tok = tu.get("cached_tokens", 0)
-            out_tok = tu.get("output_tokens", 0)
+            out_tok = tu.get("completion_tokens", 0)
             tick_usd = compute_cost_usd(
                 model_name=model_name,
                 input_tokens=in_tok,
@@ -480,16 +492,19 @@ async def run_live_cheap_benchmark(
 
         ts_tick = await engine.run_time_skip(proj.id, delta_days=7)
         tu = ts_tick.metadata.token_usage
+        ts_in = tu.get("prompt_tokens", 0)
+        ts_cached = tu.get("cached_tokens", 0)
+        ts_out = tu.get("completion_tokens", 0)
         ts_usd = compute_cost_usd(
             model_name=model_name,
-            input_tokens=tu.get("input_tokens", 0),
-            cached_tokens=tu.get("cached_tokens", 0),
-            output_tokens=tu.get("output_tokens", 0),
+            input_tokens=ts_in,
+            cached_tokens=ts_cached,
+            output_tokens=ts_out,
         )
         total_usd += ts_usd
         print(
-            f"  Tick time_skip: in={tu.get('input_tokens', 0):,}, "
-            f"out={tu.get('output_tokens', 0):,} | ${ts_usd:.5f} (~{ts_usd * usd_to_try:.2f} TL)"
+            f"  Tick time_skip: in={ts_in:,}, "
+            f"out={ts_out:,} | ${ts_usd:.5f} (~{ts_usd * usd_to_try:.2f} TL)"
         )
 
         metrics = analyze_project(db, proj.id)
@@ -529,7 +544,7 @@ async def run_live_cheap_benchmark(
             "Also list up to 3 lowest_scoring_excerpts with author_handle, excerpt, and issue.\n\n"
             "Sample posts:\n" + "\n".join(sample_lines)
         )
-        judge_router = LLMRouter(judge_cfg)
+        judge_router = LLMRouter(judge_cfg, gemini_adapter=judge_adapter)
         judge_res = await judge_router.generate_structured(
             judge_prompt,
             response_model=_AuthenticityJudgeResult,
@@ -540,9 +555,9 @@ async def run_live_cheap_benchmark(
             j = judge_res.parsed
             judge_usd = compute_cost_usd(
                 model_name=judge_model,
-                input_tokens=judge_res.input_tokens,
+                input_tokens=judge_res.prompt_tokens,
                 cached_tokens=judge_res.cached_tokens,
-                output_tokens=judge_res.output_tokens,
+                output_tokens=judge_res.completion_tokens,
             )
             total_usd += judge_usd
             avg_score = (
@@ -564,7 +579,8 @@ async def run_live_cheap_benchmark(
             if j.lowest_scoring_excerpts:
                 print("  Lowest-scoring excerpts:")
                 for ex in j.lowest_scoring_excerpts:
-                    print(f"    - @{ex.author_handle}: \"{ex.excerpt}\" -> {ex.issue}")
+                    clean_handle = ex.author_handle.lstrip("@")
+                    print(f"    - @{clean_handle}: \"{ex.excerpt}\" -> {ex.issue}")
             print(
                 f"\nTotal Run Cost: ${total_usd:.5f} USD (~{total_usd * usd_to_try:.2f} TL @ {usd_to_try:.1f} TL/$)"
             )
@@ -578,7 +594,7 @@ async def run_live_cheap_benchmark(
             print(f"Overall Live Verdict: [{'PASS' if passed else 'FAIL'}]")
             return 0 if passed else 1
 
-        print(f"ERROR: Judge call failed: {judge_res.error}")
+        print(f"ERROR: Judge call failed: {judge_res.error_detail}")
         return 1
 
 
