@@ -7,6 +7,7 @@ import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Generic, Literal, Protocol, TypeVar
 
 from dotenv import load_dotenv
@@ -60,6 +61,50 @@ class CacheRoutingError(RuntimeError):
 
 class CheckpointBudgetError(RuntimeError):
     """Raised when a tick attempts to warm more than one distinct checkpoint bucket K."""
+
+
+PERSISTED_SETTING_FIELDS: tuple[str, ...] = (
+    "cache_story_model",
+    "discourse_model",
+    "structured_json_model",
+    "max_cached_calls_per_tick",
+    "story_cache_ttl_minutes",
+    "gemini_discourse_thinking_budget",
+    "gemini_structured_thinking_budget",
+    "openai_base_url",
+    "gemini_api_key",
+    "openai_api_key",
+)
+
+
+def load_persisted_settings(settings_path: Path) -> dict[str, Any]:
+    """Load persisted local settings JSON, returning {} if missing or unreadable."""
+    if not settings_path.is_file():
+        return {}
+    try:
+        raw = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    allowed = set(PERSISTED_SETTING_FIELDS)
+    return {k: v for k, v in raw.items() if k in allowed}
+
+
+def save_persisted_settings(settings_path: Path, cfg: LLMRouterConfig) -> None:
+    """Atomically write user-editable runtime settings to local JSON."""
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {field: getattr(cfg, field) for field in PERSISTED_SETTING_FIELDS}
+    tmp_path = settings_path.with_name(f".{settings_path.name}.tmp")
+    tmp_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    if os.name == "posix":
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp_path, settings_path)
 
 
 class LLMRouterConfig(BaseModel):
@@ -129,6 +174,24 @@ class LLMRouterConfig(BaseModel):
             ),
             max_concurrency=_int_env("LLM_MAX_CONCURRENCY", 8),
         )
+
+    @classmethod
+    def from_env_and_file(
+        cls,
+        settings_path: Path | None = None,
+        *,
+        load_dotenv_file: bool = True,
+    ) -> LLMRouterConfig:
+        base = cls.from_env(load_dotenv_file=load_dotenv_file)
+        if settings_path is None:
+            return base
+        persisted = load_persisted_settings(settings_path)
+        if not persisted:
+            return base
+        try:
+            return cls(**{**base.model_dump(), **persisted})
+        except ValidationError:
+            return base
 
 
 def detect_provider(model_name: str) -> tuple[ProviderKind, str]:

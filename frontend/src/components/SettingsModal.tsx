@@ -144,7 +144,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
               {savedBanner && (
                 <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-3 py-2 text-emerald-200">
                   <Check className="h-3.5 w-3.5" />
-                  Settings updated for active session.
+                  Settings saved locally.
                 </div>
               )}
 

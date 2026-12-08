@@ -277,3 +277,84 @@ def test_user_profile_endpoint(tmp_path: Path) -> None:
     assert data["stats"]["total_replies"] == 1
     assert data["stats"]["post_karma"] == 10
     assert data["stats"]["comment_karma"] == 4
+
+
+def test_settings_persistence_across_restarts_and_masking(tmp_path: Path) -> None:
+    db_path = tmp_path / "persist.db"
+    settings_file = tmp_path / "settings.json"
+
+    app1 = create_app(db_path=db_path)
+    c1 = TestClient(app1)
+    put_resp = c1.put(
+        "/api/settings",
+        json={
+            "cache_story_model": "gemini-3.5-flash-lite",
+            "discourse_model": "gemini-3.5-flash-lite",
+            "max_cached_calls_per_tick": 33,
+            "gemini_api_key": "super-secret-gemini-key",
+            "openai_base_url": "https://example.invalid/v1",
+        },
+    )
+    assert put_resp.status_code == 200
+    masked = put_resp.json()
+    assert masked["cache_story_model"] == "gemini-3.5-flash-lite"
+    assert masked["max_cached_calls_per_tick"] == 33
+    assert masked["has_gemini_key"] is True
+    assert "gemini_api_key" not in masked
+    assert "super-secret-gemini-key" not in put_resp.text
+    assert settings_file.is_file()
+
+    # Simulate fresh process restart: new create_app loads settings.json automatically
+    app2 = create_app(db_path=db_path)
+    c2 = TestClient(app2)
+    get_resp = c2.get("/api/settings")
+    assert get_resp.status_code == 200
+    reloaded = get_resp.json()
+    assert reloaded["cache_story_model"] == "gemini-3.5-flash-lite"
+    assert reloaded["max_cached_calls_per_tick"] == 33
+    assert reloaded["openai_base_url"] == "https://example.invalid/v1"
+    assert reloaded["has_gemini_key"] is True
+    assert "super-secret-gemini-key" not in get_resp.text
+
+
+def test_spa_static_serving_and_api_404_isolation(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<!doctype html><div id='root'>SPA</div>", encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    app = create_app(db_path=tmp_path / "spa.db", frontend_dist_dir=dist_dir)
+    client = TestClient(app)
+
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    assert "SPA" in root_resp.text
+
+    deep_resp = client.get("/projects/abc/thread/123")
+    assert deep_resp.status_code == 200
+    assert "SPA" in deep_resp.text
+
+    asset_resp = client.get("/assets/app.js")
+    assert asset_resp.status_code == 200
+    assert "console.log('ok')" in asset_resp.text
+
+    api_404 = client.get("/api/nonexistent-endpoint")
+    assert api_404.status_code == 404
+    assert "SPA" not in api_404.text
+
+
+def test_launcher_port_and_frozen_registry_fallback(monkeypatch: Any) -> None:
+    import pkgutil
+    import sys
+
+    from backend.launcher import find_open_port
+    from backend.platforms.registry import discover_default_cartridges
+
+    port = find_open_port(start_port=18100, max_tries=20)
+    assert 18100 <= port < 18120
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(pkgutil, "iter_modules", lambda _path: [])
+    reg = discover_default_cartridges()
+    assert set(reg.list_ids()) >= {"pwitter", "veddit"}

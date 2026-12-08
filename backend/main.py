@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.agents.broker import mask_node_body
-from backend.agents.llm_router import LLMRouter, LLMRouterConfig
+from backend.agents.llm_router import (
+    LLMRouter,
+    LLMRouterConfig,
+    save_persisted_settings,
+)
 from backend.core.db import Database
 from backend.core.engine import SimulationEngine, TickExecutionError
 from backend.core.importer import split_manuscript_into_chapters
@@ -196,17 +203,36 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _resolve_frontend_dist_dir(explicit: str | Path | None = None) -> Path | None:
+    if explicit is not None:
+        candidate = Path(explicit)
+        return candidate if (candidate / "index.html").is_file() else None
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidate = Path(getattr(sys, "_MEIPASS")) / "frontend" / "dist"
+        if (candidate / "index.html").is_file():
+            return candidate
+    candidate = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    return candidate if (candidate / "index.html").is_file() else None
+
+
 def create_app(
     *,
     db_path: str | Path | None = None,
     router: LLMRouter | None = None,
     registry: CartridgeRegistry | None = None,
+    settings_path: str | Path | None = None,
+    frontend_dist_dir: str | Path | None = None,
 ) -> FastAPI:
     active_registry = registry if registry is not None else get_registry()
     resolved_db_path = (
         Path(db_path)
         if db_path is not None
         else Path(os.environ.get("FANDOM_SIM_DB_DIR", "./data")) / "fandom_sim.db"
+    )
+    resolved_settings_path = (
+        Path(settings_path)
+        if settings_path is not None
+        else resolved_db_path.parent / "settings.json"
     )
     db = Database(resolved_db_path, registry=active_registry)
     db_initialized = False
@@ -223,7 +249,9 @@ def create_app(
     def _get_router() -> LLMRouter:
         nonlocal runtime_router
         if runtime_router is None:
-            runtime_router = LLMRouter(LLMRouterConfig.from_env())
+            runtime_router = LLMRouter(
+                LLMRouterConfig.from_env_and_file(resolved_settings_path)
+            )
         return runtime_router
 
     def _get_engine() -> SimulationEngine:
@@ -858,7 +886,29 @@ def create_app(
         updates = req.model_dump(exclude_unset=True)
         new_cfg = active.config.model_copy(update=updates)
         active.update_config(new_cfg)
+        save_persisted_settings(resolved_settings_path, active.config)
         return _mask_settings(active.config)
+
+    dist_dir = _resolve_frontend_dist_dir(frontend_dist_dir)
+    if dist_dir is not None:
+        dist_resolved = dist_dir.resolve()
+        assets_dir = dist_resolved / "assets"
+        if assets_dir.is_dir():
+            fastapi_app.mount(
+                "/assets",
+                StaticFiles(directory=str(assets_dir)),
+                name="frontend_assets",
+            )
+
+        @fastapi_app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            if full_path:
+                candidate = (dist_resolved / full_path).resolve()
+                if candidate.is_relative_to(dist_resolved) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(dist_resolved / "index.html")
 
     return fastapi_app
 

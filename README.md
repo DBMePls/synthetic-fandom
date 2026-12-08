@@ -19,13 +19,23 @@ As a writer, you can upload chapters one by one or drop an entire manuscript int
 
 ![Author Studio](docs/screenshots/author-studio.png)
 
-## Running it locally
+## Download (Windows & Linux)
+
+Prebuilt standalone archives are published on the [GitHub Releases](https://github.com/DBMePls/synthetic-fandom/releases/latest) page—no Python, Node.js, or `.env` setup required.
+
+1. Download `synthetic-fandom-windows-x64.zip` (Windows) or `synthetic-fandom-linux-x64.tar.gz` (Linux) and extract it.
+2. Run `synthetic-fandom.exe` (Windows) or `./synthetic-fandom` (Linux). Keep the console window open; the app opens automatically in your browser.
+3. Click **Settings** in the top bar and enter your Gemini or OpenAI-compatible API key. Settings and your local database are saved in the `data/` folder next to the executable (`data/settings.json` and `data/fandom_sim.db`).
+
+*Windows note:* Because these open-source builds are unsigned, Windows SmartScreen may show an "Unknown publisher" prompt on first launch—click **More info** -> **Run anyway**.
+
+## Running from source
 
 Requires Python 3.11+ and Node.js 18+.
 
 ```bash
-git clone https://github.com/DBMePls/fandom-sim.git
-cd fandom-sim
+git clone https://github.com/DBMePls/synthetic-fandom.git
+cd synthetic-fandom
 
 python3 -m venv .venv
 source .venv/bin/activate

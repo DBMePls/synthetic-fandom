@@ -1,0 +1,116 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run pytest
+        run: pytest -v
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: synthetic-fandom-windows-x64.zip
+          - os: ubuntu-latest
+            artifact_name: synthetic-fandom-linux-x64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies & PyInstaller
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Bundle Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pyinstaller --onedir --name synthetic-fandom --noconfirm --clean `
+            --add-data "frontend/dist;frontend/dist" `
+            --collect-submodules backend.platforms `
+            --collect-submodules uvicorn `
+            --hidden-import sqlite3 `
+            backend/launcher.py
+          if (-not (Test-Path "dist/synthetic-fandom/synthetic-fandom.exe")) {
+            throw "Expected dist/synthetic-fandom/synthetic-fandom.exe was not created"
+          }
+          Compress-Archive -Path dist/synthetic-fandom -DestinationPath ${{ matrix.artifact_name }} -Force
+
+      - name: Bundle Linux binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          pyinstaller --onedir --name synthetic-fandom --noconfirm --clean \
+            --add-data "frontend/dist:frontend/dist" \
+            --collect-submodules backend.platforms \
+            --collect-submodules uvicorn \
+            --hidden-import sqlite3 \
+            backend/launcher.py
+          test -x dist/synthetic-fandom/synthetic-fandom
+          tar -czf ${{ matrix.artifact_name }} -C dist synthetic-fandom
+
+      - name: Upload build archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

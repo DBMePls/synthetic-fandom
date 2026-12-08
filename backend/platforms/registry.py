@@ -3,12 +3,14 @@ from __future__ import annotations
 import importlib
 import math
 import pkgutil
+import sys
 
 import backend.platforms as platforms_pkg
 from backend.core.models import CANONICAL_WAVE_KEYS
 from backend.platforms.base import PlatformCartridge
 
 _SKIP_MODULES: frozenset[str] = frozenset({"base", "registry"})
+_FROZEN_FALLBACK_MODULES: tuple[str, ...] = ("pwitter", "veddit")
 
 
 class CartridgeRegistry:
@@ -95,6 +97,24 @@ class CartridgeRegistry:
         return sorted(self._cartridges.keys())
 
 
+def _discover_frozen_module_names() -> list[str]:
+    prefix = "backend.platforms."
+    found: list[str] = []
+    for finder in sys.meta_path:
+        toc = getattr(finder, "toc", None)
+        if not toc:
+            continue
+        for mod_name in sorted(toc):
+            if not isinstance(mod_name, str) or not mod_name.startswith(prefix):
+                continue
+            short = mod_name[len(prefix) :]
+            if "." in short or short in _SKIP_MODULES or short.startswith("_"):
+                continue
+            if short not in found:
+                found.append(short)
+    return found if found else list(_FROZEN_FALLBACK_MODULES)
+
+
 def discover_default_cartridges() -> CartridgeRegistry:
     registry = CartridgeRegistry()
     for module_info in pkgutil.iter_modules(platforms_pkg.__path__):
@@ -104,6 +124,14 @@ def discover_default_cartridges() -> CartridgeRegistry:
         cartridge = getattr(module, "CARTRIDGE", None)
         if cartridge is not None:
             registry.register(cartridge)
+
+    if getattr(sys, "frozen", False) and not registry.list_ids():
+        for mod_name in _discover_frozen_module_names():
+            module = importlib.import_module(f"backend.platforms.{mod_name}")
+            cartridge = getattr(module, "CARTRIDGE", None)
+            if cartridge is not None:
+                registry.register(cartridge)
+
     return registry
 
 
