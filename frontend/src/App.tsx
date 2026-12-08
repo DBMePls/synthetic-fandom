@@ -1,23 +1,32 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
+  consolidateAftermath,
+  createBurner,
   createProject,
   fetchFeed,
   fetchPlatforms,
   fetchProjectDetail,
   fetchProjects,
+  fetchRelationships,
   fetchUsers,
+  postIntervention,
   resumeTick,
+  triggerTimeSkip,
   uploadChapter,
   type ChapterDropInput,
+  type CreateBurnerInput,
   type CreateProjectInput,
   type FeedNode,
+  type HumanInterventionInput,
   type PlatformDescriptor,
   type Project,
   type ProjectDetailResponse,
   type User,
+  type UserRelationship,
 } from "./api/client";
 import { ProjectSidebar } from "./components/ProjectSidebar";
+import { SettingsModal } from "./components/SettingsModal";
 import { WorldClockHeader } from "./components/WorldClockHeader";
 import { ZeitgeistInspector } from "./components/ZeitgeistInspector";
 import { getPlatformView } from "./platforms";
@@ -32,8 +41,10 @@ export function App() {
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const [feedNodes, setFeedNodes] = useState<FeedNode[]>([]);
   const [users, setUsers] = useState<User[]>([]);
+  const [relationships, setRelationships] = useState<UserRelationship[]>([]);
 
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [failedTick, setFailedTick] = useState<{
@@ -48,20 +59,23 @@ export function App() {
         setDetail(null);
         setFeedNodes([]);
         setUsers([]);
+        setRelationships([]);
         return;
       }
       try {
-        const [projDetail, nodes, simUsers] = await Promise.all([
+        const [projDetail, nodes, simUsers, rels] = await Promise.all([
           fetchProjectDetail(projectId),
           fetchFeed(projectId, {
             platform_id: platformId || undefined,
             tick_id: tickId || undefined,
           }),
           fetchUsers(projectId, { role: "sim", active_only: true }),
+          fetchRelationships(projectId),
         ]);
         setDetail(projDetail);
         setFeedNodes(nodes);
         setUsers(simUsers);
+        setRelationships(rels);
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : "Failed to load project");
       }
@@ -164,6 +178,84 @@ export function App() {
     }
   }
 
+  async function handleTimeSkip(deltaDays: number) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    setFailedTick(null);
+    try {
+      await triggerTimeSkip(selectedProjectId, deltaDays);
+      const updatedList = await fetchProjects();
+      setProjects(updatedList);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      if (err instanceof ApiError && err.tickId) {
+        setFailedTick({
+          tickId: err.tickId,
+          stage: err.stage,
+          message: err.message,
+        });
+      }
+      setErrorBanner(err instanceof Error ? err.message : "Time skip failed");
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateBurner(input: CreateBurnerInput): Promise<User | null> {
+    if (!selectedProjectId) return null;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      const created = await createBurner(selectedProjectId, input);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+      return created;
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to create burner");
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePostIntervention(input: HumanInterventionInput) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    setFailedTick(null);
+    try {
+      await postIntervention(selectedProjectId, input);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      if (err instanceof ApiError && err.tickId) {
+        setFailedTick({
+          tickId: err.tickId,
+          stage: err.stage,
+          message: err.message,
+        });
+      }
+      setErrorBanner(err instanceof Error ? err.message : "Failed to post");
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleConsolidate() {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await consolidateAftermath(selectedProjectId);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to consolidate");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const ticks = detail?.ticks ?? [];
   const latestTick = ticks.length > 0 ? ticks[ticks.length - 1] : null;
   const latestFailedTick =
@@ -200,8 +292,13 @@ export function App() {
         <WorldClockHeader
           project={detail?.project ?? null}
           latestTick={latestTick}
+          pendingAftermathCount={detail?.pending_aftermath_count ?? 0}
+          busy={busy}
           inspectorOpen={inspectorOpen}
           onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+          onTimeSkip={handleTimeSkip}
+          onConsolidate={handleConsolidate}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
 
         {errorBanner && (
@@ -258,6 +355,10 @@ export function App() {
                 ticks={ticks}
                 selectedTickId={selectedTickId}
                 onSelectTick={setSelectedTickId}
+                humanAccounts={detail.human_accounts ?? []}
+                busy={busy}
+                onPostIntervention={handlePostIntervention}
+                onCreateBurner={handleCreateBurner}
               />
             ) : null}
           </main>
@@ -267,10 +368,15 @@ export function App() {
               zeitgeist={detail.zeitgeist}
               spaces={detail.spaces}
               users={users}
+              eras={detail.eras ?? []}
+              relationships={relationships}
+              humanAccounts={detail.human_accounts ?? []}
             />
           )}
         </div>
       </div>
+
+      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }

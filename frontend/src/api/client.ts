@@ -255,12 +255,95 @@ export interface User {
   active_spaces: string[];
 }
 
+export interface FandomEra {
+  id: string;
+  project_id: string;
+  era_index: number;
+  title: string;
+  chapter_range: string;
+  sim_day_range: string;
+  summary: string;
+}
+
+export interface UserRelationship {
+  project_id: string;
+  user_a_id: string;
+  user_b_id: string;
+  interaction_count: number;
+  affinity: number;
+  memory_note: string;
+  last_sim_day: number;
+}
+
+export interface SettingsResponse {
+  cache_story_model: string;
+  discourse_model: string;
+  structured_json_model: string;
+  max_cached_calls_per_tick: number;
+  story_cache_ttl_minutes: number;
+  gemini_discourse_thinking_budget: number | null;
+  gemini_structured_thinking_budget: number | null;
+  openai_base_url: string;
+  has_gemini_key: boolean;
+  has_openai_key: boolean;
+}
+
+export interface UpdateSettingsInput {
+  cache_story_model?: string;
+  discourse_model?: string;
+  structured_json_model?: string;
+  max_cached_calls_per_tick?: number;
+  story_cache_ttl_minutes?: number;
+  gemini_discourse_thinking_budget?: number | null;
+  gemini_structured_thinking_budget?: number | null;
+  openai_base_url?: string;
+  gemini_api_key?: string;
+  openai_api_key?: string;
+}
+
+export interface CreateBurnerInput {
+  handle: string;
+  display_name?: string;
+}
+
+export interface HumanInterventionInput {
+  author_id: string;
+  platform_id: string;
+  space_id: string;
+  node_type: NodeType;
+  body: string;
+  title?: string | null;
+  parent_id?: string | null;
+  quoted_node_id?: string | null;
+  force_aftermath?: boolean;
+}
+
+export interface HumanInterventionResponse {
+  tick: SimulationTick;
+  pending_aftermath_count: number;
+}
+
+export interface ConsolidateResponse {
+  consolidated: boolean;
+  tick: SimulationTick | null;
+  zeitgeist: ZeitgeistRecord | null;
+  pending_aftermath_count: number;
+}
+
+export interface TimeSkipResponse {
+  project: Project | null;
+  tick: SimulationTick;
+}
+
 export interface ProjectDetailResponse {
   project: Project;
   spaces: Space[];
   chapters: Chapter[];
   zeitgeist: ZeitgeistRecord | null;
+  eras: FandomEra[];
   ticks: SimulationTick[];
+  human_accounts: User[];
+  pending_aftermath_count: number;
 }
 
 export interface ChapterDropResponse {
@@ -407,4 +490,73 @@ export function fetchUsers(
 
 export function fetchZeitgeist(projectId: string): Promise<ZeitgeistRecord> {
   return requestJson<ZeitgeistRecord>(`/api/projects/${projectId}/zeitgeist`);
+}
+
+export function fetchEras(projectId: string): Promise<FandomEra[]> {
+  return requestJson<FandomEra[]>(`/api/projects/${projectId}/eras`);
+}
+
+export function fetchRelationships(
+  projectId: string,
+  userId?: string
+): Promise<UserRelationship[]> {
+  const suffix = userId ? `?user_id=${encodeURIComponent(userId)}` : "";
+  return requestJson<UserRelationship[]>(
+    `/api/projects/${projectId}/relationships${suffix}`
+  );
+}
+
+export function triggerTimeSkip(
+  projectId: string,
+  deltaDays: number
+): Promise<TimeSkipResponse> {
+  return requestJson<TimeSkipResponse>(`/api/projects/${projectId}/time-skip`, {
+    method: "POST",
+    body: JSON.stringify({ delta_days: deltaDays }),
+  });
+}
+
+export function createBurner(
+  projectId: string,
+  input: CreateBurnerInput
+): Promise<User> {
+  return requestJson<User>(`/api/projects/${projectId}/burners`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function postIntervention(
+  projectId: string,
+  input: HumanInterventionInput
+): Promise<HumanInterventionResponse> {
+  return requestJson<HumanInterventionResponse>(
+    `/api/projects/${projectId}/interventions`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function consolidateAftermath(
+  projectId: string
+): Promise<ConsolidateResponse> {
+  return requestJson<ConsolidateResponse>(
+    `/api/projects/${projectId}/consolidate`,
+    { method: "POST" }
+  );
+}
+
+export function fetchSettings(): Promise<SettingsResponse> {
+  return requestJson<SettingsResponse>("/api/settings");
+}
+
+export function updateSettings(
+  input: UpdateSettingsInput
+): Promise<SettingsResponse> {
+  return requestJson<SettingsResponse>("/api/settings", {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
 }

@@ -3,8 +3,11 @@ import {
   AlertCircle,
   Clock,
   Cpu,
+  FastForward,
+  Layers,
   PanelRightClose,
   PanelRightOpen,
+  Settings,
   Users,
 } from "lucide-react";
 import type { Project, SimulationTick } from "../api/client";
@@ -12,22 +15,40 @@ import type { Project, SimulationTick } from "../api/client";
 interface WorldClockHeaderProps {
   project: Project | null;
   latestTick: SimulationTick | null;
+  pendingAftermathCount: number;
+  busy: boolean;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  onTimeSkip: (deltaDays: number) => void;
+  onConsolidate: () => void;
+  onOpenSettings: () => void;
 }
 
 export function WorldClockHeader({
   project,
   latestTick,
+  pendingAftermathCount,
+  busy,
   inspectorOpen,
   onToggleInspector,
+  onTimeSkip,
+  onConsolidate,
+  onOpenSettings,
 }: WorldClockHeaderProps) {
   if (!project) {
     return (
       <header className="flex h-14 items-center justify-between border-b border-slate-800 bg-slate-900/80 px-5">
         <span className="text-sm font-semibold tracking-tight text-slate-200">
-          Fandom Sim — Phase 1
+          Fandom Sim
         </span>
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+        >
+          <Settings className="h-3.5 w-3.5" />
+          Settings
+        </button>
       </header>
     );
   }
@@ -54,6 +75,42 @@ export function WorldClockHeader({
           <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300">
             Ch {project.last_chapter_num}
           </span>
+
+          {/* Pass Time Controls */}
+          <div className="inline-flex items-center rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+            <span className="inline-flex items-center gap-1 px-1.5 text-slate-400">
+              <FastForward className="h-3 w-3" />
+            </span>
+            {[
+              { label: "+1d", days: 1 },
+              { label: "+1w", days: 7 },
+              { label: "+1m", days: 30 },
+            ].map((opt) => (
+              <button
+                key={opt.days}
+                type="button"
+                disabled={busy}
+                onClick={() => onTimeSkip(opt.days)}
+                className="rounded px-2 py-0.5 font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                title={`Pass ${opt.days} day${opt.days === 1 ? "" : "s"}`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {pendingAftermathCount > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onConsolidate}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-950/60 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-900/60 disabled:opacity-40"
+              title="Run coalesced Aftermath consolidation for pending human interventions"
+            >
+              <Layers className="h-3 w-3" />
+              Consolidate ({pendingAftermathCount})
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
@@ -71,6 +128,15 @@ export function WorldClockHeader({
             <Users className="h-3.5 w-3.5 text-sky-400" />
             {project.dynamics.active_reader_est.toLocaleString()}
           </span>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          >
+            <Settings className="h-3.5 w-3.5" />
+            Settings
+          </button>
 
           <button
             type="button"

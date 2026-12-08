@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react";
 import {
+  BadgeCheck,
   Ban,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   Eye,
   Flame,
   Heart,
@@ -11,9 +13,24 @@ import {
   MessageCircle,
   Quote,
   Repeat2,
+  Reply,
+  ShieldAlert,
 } from "lucide-react";
 import type { FeedNode } from "../api/client";
+import { HumanComposer } from "../components/HumanComposer";
 import type { PlatformViewProps } from "./types";
+
+function OfficialAuthorBadge({ node }: { node: FeedNode }) {
+  if (node.author_role !== "human_author" && node.node_type !== "author_post") {
+    return null;
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded bg-indigo-950/90 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300 ring-1 ring-indigo-500/40">
+      <BadgeCheck className="h-3 w-3" />
+      Official Author
+    </span>
+  );
+}
 
 function StatusBadge({ status }: { status: FeedNode["status"] }) {
   if (status === "active") return null;
@@ -36,9 +53,17 @@ function StatusBadge({ status }: { status: FeedNode["status"] }) {
 function PwitterCard({
   node,
   replies,
+  currentPlatformId,
+  supportsQuotes,
+  onReply,
+  onQuote,
 }: {
   node: FeedNode;
   replies: FeedNode[];
+  currentPlatformId: string;
+  supportsQuotes: boolean;
+  onReply: (target: FeedNode) => void;
+  onQuote: (target: FeedNode) => void;
 }) {
   const [showReplies, setShowReplies] = useState(false);
   const quotesCount = node.metrics.quotes_count ?? 0;
@@ -46,15 +71,26 @@ function PwitterCard({
   const isRatioed =
     quotesCount + node.metrics.replies_count > node.metrics.likes &&
     quotesCount + node.metrics.replies_count >= 2;
+  const canReply = node.status === "active";
+  const canQuote = supportsQuotes && node.status !== "removed";
+  const isModNotice = node.node_type === "mod_notice";
 
   return (
-    <article className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 transition hover:border-slate-700">
+    <article
+      className={`rounded-xl border p-4 transition ${
+        isModNotice
+          ? "border-amber-500/40 bg-amber-950/20"
+          : "border-slate-800 bg-slate-900/70 hover:border-slate-700"
+      }`}
+    >
       <div className="flex items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
+          {isModNotice && <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />}
           <span className="text-sm font-semibold text-slate-100">
             {node.author_display_name}
           </span>
           <span className="text-xs text-slate-400">@{node.author_handle}</span>
+          <OfficialAuthorBadge node={node} />
           <span className="text-[11px] text-slate-500">· {node.sim_timestamp}</span>
         </div>
         <div className="flex items-center gap-1.5">
@@ -87,12 +123,20 @@ function PwitterCard({
       {/* Embedded Quoted Post */}
       {node.quoted_node && (
         <div className="mt-2.5 rounded-lg border border-slate-700/80 bg-slate-950/80 p-3 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-medium text-slate-300">
               {node.quoted_node.author_display_name}{" "}
               <span className="text-slate-500">@{node.quoted_node.author_handle}</span>
             </span>
-            <StatusBadge status={node.quoted_node.status} />
+            <div className="flex items-center gap-1.5">
+              {node.quoted_node.platform_id !== currentPlatformId && (
+                <span className="inline-flex items-center gap-1 rounded bg-sky-950/80 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                  <ExternalLink className="h-2.5 w-2.5" />
+                  from {node.quoted_node.platform_id}
+                </span>
+              )}
+              <StatusBadge status={node.quoted_node.status} />
+            </div>
           </div>
           {node.quoted_node.title && (
             <div className="mt-1 font-semibold text-slate-200">
@@ -167,11 +211,34 @@ function PwitterCard({
         </span>
 
         {isRatioed && (
-          <span className="ml-auto inline-flex items-center gap-1 rounded-full bg-rose-950/80 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
+          <span className="inline-flex items-center gap-1 rounded-full bg-rose-950/80 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
             <Flame className="h-3 w-3" />
             Ratio
           </span>
         )}
+
+        <div className="ml-auto flex items-center gap-2">
+          {canReply && (
+            <button
+              type="button"
+              onClick={() => onReply(node)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-indigo-300"
+            >
+              <Reply className="h-3 w-3" />
+              Reply
+            </button>
+          )}
+          {canQuote && (
+            <button
+              type="button"
+              onClick={() => onQuote(node)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+            >
+              <Quote className="h-3 w-3" />
+              Quote
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Inline expandable replies */}
@@ -180,11 +247,19 @@ function PwitterCard({
           {replies.map((reply) => (
             <div
               key={reply.id}
-              className="rounded-lg bg-slate-950/70 p-2.5 text-xs"
+              className={`rounded-lg p-2.5 text-xs ${
+                reply.node_type === "mod_notice"
+                  ? "border border-amber-500/40 bg-amber-950/25"
+                  : "bg-slate-950/70"
+              }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-slate-300">
-                  @{reply.author_handle}{" "}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex flex-wrap items-center gap-1.5 font-medium text-slate-300">
+                  {reply.node_type === "mod_notice" && (
+                    <ShieldAlert className="h-3 w-3 text-amber-400" />
+                  )}
+                  @{reply.author_handle}
+                  <OfficialAuthorBadge node={reply} />
                   <span className="text-slate-500">· {reply.sim_timestamp}</span>
                 </span>
                 <StatusBadge status={reply.status} />
@@ -199,6 +274,16 @@ function PwitterCard({
               <div className="mt-1.5 flex items-center gap-3 text-[11px] text-slate-500">
                 <span>{reply.metrics.likes} likes</span>
                 <span>{reply.metrics.replies_count} replies</span>
+                {canReply && reply.status === "active" && (
+                  <button
+                    type="button"
+                    onClick={() => onReply(reply)}
+                    className="ml-auto inline-flex items-center gap-1 text-slate-400 hover:text-indigo-300"
+                  >
+                    <Reply className="h-3 w-3" />
+                    Reply
+                  </button>
+                )}
               </div>
             </div>
           ))}
@@ -210,12 +295,21 @@ function PwitterCard({
 
 export function PwitterView({
   platform,
+  spaces,
   nodes,
   ticks,
   selectedTickId,
   onSelectTick,
+  humanAccounts,
+  busy,
+  onPostIntervention,
+  onCreateBurner,
 }: PlatformViewProps) {
   const [sortMode, setSortMode] = useState<"top" | "latest">("top");
+  const [replyTarget, setReplyTarget] = useState<FeedNode | null>(null);
+  const [quoteTarget, setQuoteTarget] = useState<FeedNode | null>(null);
+  const primarySpace = spaces[0] ?? null;
+  const supportsQuotes = Boolean(platform.metric_capabilities.supports_quotes);
 
   const { topLevel, repliesByRoot } = useMemo(() => {
     const byRoot = new Map<string, FeedNode[]>();
@@ -305,6 +399,21 @@ export function PwitterView({
         </div>
       </div>
 
+      <HumanComposer
+        platform={platform}
+        targetSpace={primarySpace}
+        humanAccounts={humanAccounts}
+        busy={busy}
+        replyTarget={replyTarget}
+        quoteTarget={quoteTarget}
+        onClearTarget={() => {
+          setReplyTarget(null);
+          setQuoteTarget(null);
+        }}
+        onPostIntervention={onPostIntervention}
+        onCreateBurner={onCreateBurner}
+      />
+
       {topLevel.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
           No posts on {platform.display_name} yet. Publish a chapter to start the simulation.
@@ -316,6 +425,16 @@ export function PwitterView({
               key={node.id}
               node={node}
               replies={repliesByRoot.get(node.id) ?? []}
+              currentPlatformId={platform.platform_id}
+              supportsQuotes={supportsQuotes}
+              onReply={(target) => {
+                setQuoteTarget(null);
+                setReplyTarget(target);
+              }}
+              onQuote={(target) => {
+                setReplyTarget(null);
+                setQuoteTarget(target);
+              }}
             />
           ))}
         </div>

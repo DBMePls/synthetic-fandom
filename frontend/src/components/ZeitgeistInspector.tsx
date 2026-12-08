@@ -1,46 +1,107 @@
-import { useState } from "react";
-import { Flame, Globe, Sparkles, Users } from "lucide-react";
-import type { Space, User, ZeitgeistRecord } from "../api/client";
+import { useMemo, useState } from "react";
+import {
+  Award,
+  BookOpen,
+  Flame,
+  Globe,
+  Link2,
+  Shield,
+  Sparkles,
+  Users,
+} from "lucide-react";
+import type {
+  FandomEra,
+  Space,
+  User,
+  UserRelationship,
+  ZeitgeistRecord,
+} from "../api/client";
 
 interface ZeitgeistInspectorProps {
   zeitgeist: ZeitgeistRecord | null;
   spaces: Space[];
   users: User[];
+  eras: FandomEra[];
+  relationships: UserRelationship[];
+  humanAccounts: User[];
 }
 
 export function ZeitgeistInspector({
   zeitgeist,
   spaces,
   users,
+  eras,
+  relationships,
+  humanAccounts,
 }: ZeitgeistInspectorProps) {
-  const [tab, setTab] = useState<"zeitgeist" | "cast">("zeitgeist");
+  const [tab, setTab] = useState<"zeitgeist" | "eras" | "ties" | "cast">("zeitgeist");
   const state = zeitgeist?.state;
+
+  const handleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of [...users, ...humanAccounts]) {
+      map.set(u.id, u.handle.replace(/^@+/, ""));
+    }
+    return map;
+  }, [users, humanAccounts]);
+
+  const spaceDisplayById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sp of spaces) {
+      map.set(sp.space_id, sp.display_name);
+    }
+    return map;
+  }, [spaces]);
 
   return (
     <aside className="flex h-full w-80 shrink-0 flex-col border-l border-slate-800 bg-slate-900/60">
-      <div className="flex border-b border-slate-800">
+      <div className="grid grid-cols-4 border-b border-slate-800 text-[11px]">
         <button
           type="button"
           onClick={() => setTab("zeitgeist")}
-          className={`flex flex-1 items-center justify-center gap-1.5 py-2.5 text-xs font-semibold ${
+          className={`flex items-center justify-center gap-1 py-2.5 font-semibold ${
             tab === "zeitgeist"
               ? "border-b-2 border-indigo-500 text-indigo-300"
               : "text-slate-400 hover:text-slate-200"
           }`}
         >
-          <Sparkles className="h-3.5 w-3.5" />
-          Zeitgeist
+          <Sparkles className="h-3 w-3" />
+          Vibe
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("eras")}
+          className={`flex items-center justify-center gap-1 py-2.5 font-semibold ${
+            tab === "eras"
+              ? "border-b-2 border-indigo-500 text-indigo-300"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <BookOpen className="h-3 w-3" />
+          Eras ({eras.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("ties")}
+          className={`flex items-center justify-center gap-1 py-2.5 font-semibold ${
+            tab === "ties"
+              ? "border-b-2 border-indigo-500 text-indigo-300"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Link2 className="h-3 w-3" />
+          Ties ({relationships.length})
         </button>
         <button
           type="button"
           onClick={() => setTab("cast")}
-          className={`flex flex-1 items-center justify-center gap-1.5 py-2.5 text-xs font-semibold ${
+          className={`flex items-center justify-center gap-1 py-2.5 font-semibold ${
             tab === "cast"
               ? "border-b-2 border-indigo-500 text-indigo-300"
               : "text-slate-400 hover:text-slate-200"
           }`}
         >
-          <Users className="h-3.5 w-3.5" />
+          <Users className="h-3 w-3" />
           Cast ({users.length})
         </button>
       </div>
@@ -63,6 +124,47 @@ export function ZeitgeistInspector({
                   Author Perception
                 </h3>
                 <p className="text-slate-300">{state.author_perception}</p>
+              </section>
+            )}
+
+            {state && state.known_figures.length > 0 && (
+              <section>
+                <h3 className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  <Award className="h-3 w-3 text-indigo-400" />
+                  Known Figures ({state.known_figures.length})
+                </h3>
+                <div className="space-y-1.5">
+                  {state.known_figures.map((kf) => (
+                    <div
+                      key={kf.user_id}
+                      className="rounded border border-slate-800 bg-slate-950 px-2.5 py-1.5"
+                    >
+                      <div className="font-semibold text-indigo-300">
+                        @{kf.handle.replace(/^@+/, "")}
+                      </div>
+                      {kf.note && <p className="mt-0.5 text-slate-400">{kf.note}</p>}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {state && Object.keys(state.platform_splits).length > 0 && (
+              <section>
+                <h3 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Platform Splits
+                </h3>
+                <div className="space-y-1.5">
+                  {Object.entries(state.platform_splits).map(([pid, summary]) => (
+                    <div
+                      key={pid}
+                      className="rounded border border-slate-800 bg-slate-950 p-2"
+                    >
+                      <div className="font-semibold uppercase text-sky-300">{pid}</div>
+                      <p className="mt-0.5 text-slate-300">{summary}</p>
+                    </div>
+                  ))}
+                </div>
               </section>
             )}
 
@@ -178,6 +280,74 @@ export function ZeitgeistInspector({
               </div>
             </section>
           </div>
+        ) : tab === "eras" ? (
+          <div className="space-y-2.5">
+            {eras.length === 0 ? (
+              <p className="text-slate-500">
+                No fandom eras closed yet. Eras archive automatically after major phase
+                transitions.
+              </p>
+            ) : (
+              eras.map((era) => (
+                <div
+                  key={era.id}
+                  className="rounded-lg border border-slate-800 bg-slate-950 p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-indigo-300">
+                      Era {era.era_index}: {era.title}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-slate-400">
+                    {era.chapter_range} · {era.sim_day_range}
+                  </div>
+                  <p className="mt-1.5 leading-relaxed text-slate-300">{era.summary}</p>
+                </div>
+              ))
+            )}
+          </div>
+        ) : tab === "ties" ? (
+          <div className="space-y-2">
+            {relationships.length === 0 ? (
+              <p className="text-slate-500">
+                No recurring interpersonal ties recorded yet.
+              </p>
+            ) : (
+              relationships.map((rel) => {
+                const aHandle = handleById.get(rel.user_a_id) ?? rel.user_a_id.slice(0, 8);
+                const bHandle = handleById.get(rel.user_b_id) ?? rel.user_b_id.slice(0, 8);
+                const pos = rel.affinity >= 0;
+                return (
+                  <div
+                    key={`${rel.user_a_id}-${rel.user_b_id}`}
+                    className="rounded-lg border border-slate-800 bg-slate-950 p-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold text-slate-200">
+                        @{aHandle} → @{bHandle}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          pos
+                            ? "bg-emerald-950/80 text-emerald-300"
+                            : "bg-rose-950/80 text-rose-300"
+                        }`}
+                      >
+                        {rel.affinity >= 0 ? `+${rel.affinity.toFixed(2)}` : rel.affinity.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[10px] text-slate-500">
+                      {rel.interaction_count} interaction
+                      {rel.interaction_count === 1 ? "" : "s"} · Day {rel.last_sim_day}
+                    </div>
+                    {rel.memory_note && (
+                      <p className="mt-1 text-slate-300">{rel.memory_note}</p>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
         ) : (
           <div className="space-y-2.5">
             {users.length === 0 ? (
@@ -200,6 +370,19 @@ export function ZeitgeistInspector({
                     Rep {u.reputation_score.toFixed(1)} ·{" "}
                     {u.active_platforms.join(", ") || "none"}
                   </div>
+                  {u.is_mod_spaces.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {u.is_mod_spaces.map((sid) => (
+                        <span
+                          key={sid}
+                          className="inline-flex items-center gap-1 rounded bg-amber-950/70 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                        >
+                          <Shield className="h-2.5 w-2.5" />
+                          Mod: {spaceDisplayById.get(sid) ?? sid}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {u.current_lenses.length > 0 && (
                     <div className="mt-1.5 flex flex-wrap gap-1">
                       {u.current_lenses.map((lens, idx) => (
