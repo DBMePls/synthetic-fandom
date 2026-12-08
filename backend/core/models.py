@@ -320,6 +320,17 @@ class Chapter(BaseModel):
     published_sim_day: int = Field(ge=0)
 
 
+class ChapterDraft(BaseModel):
+    id: str
+    project_id: str
+    order_index: int = Field(ge=0)
+    title: str
+    raw_text: str
+    word_count: int = Field(ge=0)
+    author_note: str = ""
+    created_at: str | None = None
+
+
 class Space(BaseModel):
     project_id: str
     space_id: str

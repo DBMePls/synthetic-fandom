@@ -6,8 +6,12 @@ export interface NodeEngagementState {
   reposted?: boolean;
 }
 
+function keyPrefix(projectId: string, actorId: string): string {
+  return `fandom_sim_eng:${projectId}:${actorId}:`;
+}
+
 function storageKey(projectId: string, actorId: string, nodeId: string): string {
-  return `fandom_sim_eng:${projectId}:${actorId}:${nodeId}`;
+  return `${keyPrefix(projectId, actorId)}${nodeId}`;
 }
 
 export function getNodeEngagement(
@@ -28,6 +32,35 @@ export function getNodeEngagement(
   } catch {
     return {};
   }
+}
+
+export function listActorEngagements(
+  projectId: string,
+  actorId: string
+): Record<string, NodeEngagementState> {
+  if (!projectId || !actorId) return {};
+  const prefix = keyPrefix(projectId, actorId);
+  const result: Record<string, NodeEngagementState> = {};
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      const nodeId = key.slice(prefix.length);
+      const raw = window.localStorage.getItem(key);
+      if (!raw || !nodeId) continue;
+      const parsed = JSON.parse(raw) as NodeEngagementState;
+      if (parsed.liked || parsed.disliked || parsed.reposted) {
+        result[nodeId] = {
+          liked: Boolean(parsed.liked),
+          disliked: Boolean(parsed.disliked),
+          reposted: Boolean(parsed.reposted),
+        };
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return result;
 }
 
 export function setNodeEngagement(
@@ -57,29 +90,42 @@ export function setNodeEngagement(
 }
 
 export function useEngagementStore(projectId: string, actorId: string) {
-  const [cache, setCache] = useState<Record<string, NodeEngagementState>>({});
+  const [allStates, setAllStates] = useState<Record<string, NodeEngagementState>>(
+    () => listActorEngagements(projectId, actorId)
+  );
 
   useEffect(() => {
-    setCache({});
+    setAllStates(listActorEngagements(projectId, actorId));
   }, [projectId, actorId]);
 
   const getState = useCallback(
     (nodeId: string): NodeEngagementState => {
       if (!projectId || !actorId) return {};
-      if (nodeId in cache) return cache[nodeId];
-      return getNodeEngagement(projectId, actorId, nodeId);
+      return allStates[nodeId] ?? {};
     },
-    [projectId, actorId, cache]
+    [projectId, actorId, allStates]
   );
 
   const setState = useCallback(
     (nodeId: string, next: NodeEngagementState) => {
       if (!projectId || !actorId) return;
       setNodeEngagement(projectId, actorId, nodeId, next);
-      setCache((prev) => ({ ...prev, [nodeId]: next }));
+      setAllStates((prev) => {
+        const copy = { ...prev };
+        if (!next.liked && !next.disliked && !next.reposted) {
+          delete copy[nodeId];
+        } else {
+          copy[nodeId] = {
+            liked: Boolean(next.liked),
+            disliked: Boolean(next.disliked),
+            reposted: Boolean(next.reposted),
+          };
+        }
+        return copy;
+      });
     },
     [projectId, actorId]
   );
 
-  return { getState, setState };
+  return { allStates, getState, setState };
 }

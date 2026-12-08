@@ -21,6 +21,7 @@ import {
   Repeat2,
   Search,
   ShieldAlert,
+  Trash2,
   User as UserIcon,
   UserPlus,
   X,
@@ -118,6 +119,7 @@ interface TweetCardProps {
   knownFigureIds: Set<string>;
   liked: boolean;
   reposted: boolean;
+  canDelete?: boolean;
   showConnectorBelow?: boolean;
   compact?: boolean;
   onOpenPost: (nodeId: string) => void;
@@ -125,6 +127,7 @@ interface TweetCardProps {
   onToggleLike: (node: FeedNode) => void;
   onToggleRepost: (node: FeedNode) => void;
   onOpenQuote: (node: FeedNode) => void;
+  onDelete?: (nodeId: string) => void;
   onClickTag: (tag: string) => void;
   onClickQuoted: (quoted: NonNullable<FeedNode["quoted_node"]>) => void;
 }
@@ -136,6 +139,7 @@ function TweetCard({
   knownFigureIds,
   liked,
   reposted,
+  canDelete = false,
   showConnectorBelow = false,
   compact = false,
   onOpenPost,
@@ -143,9 +147,11 @@ function TweetCard({
   onToggleLike,
   onToggleRepost,
   onOpenQuote,
+  onDelete,
   onClickTag,
   onClickQuoted,
 }: TweetCardProps) {
+  const [confirmDel, setConfirmDel] = useState(false);
   const quotesCount = node.metrics.quotes_count ?? 0;
   const repostsCount = node.metrics.reposts ?? 0;
   const isRatioed =
@@ -396,6 +402,49 @@ function TweetCard({
                 Ratio
               </span>
             )}
+
+            {canDelete && onDelete && (
+              confirmDel ? (
+                <span
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDelete(node.id);
+                      setConfirmDel(false);
+                    }}
+                    className="rounded-full bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-500"
+                  >
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmDel(false);
+                    }}
+                    className="text-[#71767B] hover:text-white"
+                  >
+                    Cancel
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmDel(true);
+                  }}
+                  className="rounded-full p-1.5 text-[#71767B] transition hover:bg-rose-500/10 hover:text-rose-400"
+                  title="Delete post"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )
+            )}
           </div>
         </div>
       </div>
@@ -415,15 +464,26 @@ export function PwitterView({
   onSelectTick,
   humanAccounts,
   busy,
-  focusedNodeId,
-  onClearFocusedNode,
+  route,
+  onNavigate,
+  onGoBack,
   onNavigateToNode,
   onEngageNode,
+  onDeleteNode,
   onPostIntervention,
   onCreateBurner,
 }: PlatformViewProps) {
-  const [routeStack, setRouteStack] = useState<PwitterRoute[]>([{ kind: "feed" }]);
-  const currentRoute = routeStack[routeStack.length - 1];
+  const currentRoute: PwitterRoute = useMemo(() => {
+    if (route.platformId !== platform.platform_id) return { kind: "feed" };
+    if (route.view === "explore") return { kind: "explore" };
+    if (route.view === "post") {
+      return { kind: "post", nodeId: route.nodeId, showQuotes: route.showQuotes };
+    }
+    if (route.view === "profile") {
+      return { kind: "profile", userId: route.userId };
+    }
+    return { kind: "feed" };
+  }, [route, platform.platform_id]);
 
   const [sortMode, setSortMode] = useState<"top" | "latest">("top");
   const [searchQuery, setSearchQuery] = useState("");
@@ -455,7 +515,9 @@ export function PwitterView({
   const [burnerDisplay, setBurnerDisplay] = useState("");
 
   // Profile View state
-  const [profileTab, setProfileTab] = useState<"posts" | "replies" | "media">("posts");
+  const [profileTab, setProfileTab] = useState<"posts" | "replies" | "media" | "likes">(
+    "posts"
+  );
   const [profileData, setProfileData] = useState<UserProfileResponse | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
 
@@ -484,31 +546,39 @@ export function PwitterView({
 
   const engagement = useEngagementStore(project.id, selectedAccount?.id ?? "");
 
-  const navigateTo = useCallback((next: PwitterRoute) => {
-    setRouteStack((prev) => [...prev, next]);
-  }, []);
+  const navigateTo = useCallback(
+    (next: PwitterRoute) => {
+      if (next.kind === "feed") {
+        onNavigate({ platformId: platform.platform_id, view: "feed" });
+      } else if (next.kind === "explore") {
+        onNavigate({ platformId: platform.platform_id, view: "explore" });
+      } else if (next.kind === "post") {
+        onNavigate({
+          platformId: platform.platform_id,
+          view: "post",
+          nodeId: next.nodeId,
+          showQuotes: next.showQuotes,
+        });
+      } else {
+        onNavigate({
+          platformId: platform.platform_id,
+          view: "profile",
+          userId: next.userId,
+        });
+      }
+    },
+    [onNavigate, platform.platform_id]
+  );
 
   const goBack = useCallback(() => {
-    setRouteStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : [{ kind: "feed" }]));
-  }, []);
+    onGoBack();
+  }, [onGoBack]);
 
   const resetToFeed = useCallback(() => {
-    setRouteStack([{ kind: "feed" }]);
+    onNavigate({ platformId: platform.platform_id, view: "feed" });
     setSearchQuery("");
     setActiveFilter(null);
-  }, []);
-
-  // Cross-platform deep-link listener
-  useEffect(() => {
-    if (!focusedNodeId) return;
-    const target = nodes.find(
-      (n) => n.id === focusedNodeId && n.platform_id === platform.platform_id
-    );
-    if (target) {
-      setRouteStack([{ kind: "feed" }, { kind: "post", nodeId: target.id }]);
-      onClearFocusedNode();
-    }
-  }, [focusedNodeId, nodes, platform.platform_id, onClearFocusedNode]);
+  }, [onNavigate, platform.platform_id]);
 
   // Escape closes modals
   useEffect(() => {
@@ -739,12 +809,12 @@ export function PwitterView({
 
   function handleClickTag(tag: string) {
     setActiveFilter({ type: "tag", value: tag });
-    setRouteStack([{ kind: "feed" }]);
+    navigateTo({ kind: "feed" });
   }
 
   function handleClickMeme(phrase: string) {
     setActiveFilter({ type: "meme", value: phrase });
-    setRouteStack([{ kind: "feed" }]);
+    navigateTo({ kind: "feed" });
   }
 
   async function handleInlineFeedPost(e: React.FormEvent) {
@@ -849,13 +919,22 @@ export function PwitterView({
   const memes = zeitgeist?.state.active_memes_with_age ?? [];
   const faultLines = zeitgeist?.state.fault_lines ?? [];
 
+  const isOwnProfile = Boolean(
+    selectedAccount && profileData && profileData.user.id === selectedAccount.id
+  );
+
   const profileFilteredNodes = useMemo(() => {
+    if (profileTab === "likes") {
+      return [...nodes]
+        .reverse()
+        .filter((n) => Boolean(engagement.allStates[n.id]?.liked));
+    }
     if (!profileData) return [];
     const list = [...profileData.nodes].reverse();
     if (profileTab === "replies") return list.filter((n) => n.parent_id !== null);
     if (profileTab === "media") return list.filter((n) => n.node_type === "fanwork");
     return list.filter((n) => n.parent_id === null && n.node_type !== "fanwork");
-  }, [profileData, profileTab]);
+  }, [profileData, profileTab, nodes, engagement.allStates]);
 
   return (
     <div className="min-h-full w-full bg-black text-[#E7E9EA]">
@@ -1243,6 +1322,14 @@ export function PwitterView({
                         knownFigureIds={knownFigureIds}
                         liked={Boolean(eng.liked)}
                         reposted={Boolean(eng.reposted)}
+                        canDelete={Boolean(
+                          selectedAccount &&
+                            node.author_id === selectedAccount.id &&
+                            node.status !== "removed"
+                        )}
+                        onDelete={(nid) =>
+                          selectedAccount && void onDeleteNode(nid, selectedAccount.id)
+                        }
                         onOpenPost={(id) => navigateTo({ kind: "post", nodeId: id })}
                         onOpenProfile={(uid) =>
                           navigateTo({ kind: "profile", userId: uid })
@@ -1375,16 +1462,7 @@ export function PwitterView({
               <div className="sticky top-0 z-10 flex items-center gap-4 border-b border-[#2F3336] bg-black/80 px-4 py-3 backdrop-blur-md">
                 <button
                   type="button"
-                  onClick={() => {
-                    if (currentRoute.showQuotes) {
-                      setRouteStack((prev) => [
-                        ...prev.slice(0, -1),
-                        { kind: "post", nodeId: currentRoute.nodeId, showQuotes: false },
-                      ]);
-                    } else {
-                      goBack();
-                    }
-                  }}
+                  onClick={goBack}
                   className="rounded-full p-1.5 text-[#E7E9EA] hover:bg-white/10"
                   aria-label="Back"
                 >
@@ -1624,14 +1702,11 @@ export function PwitterView({
                           <button
                             type="button"
                             onClick={() =>
-                              setRouteStack((prev) => [
-                                ...prev.slice(0, -1),
-                                {
-                                  kind: "post",
-                                  nodeId: focalNode.id,
-                                  showQuotes: true,
-                                },
-                              ])
+                              navigateTo({
+                                kind: "post",
+                                nodeId: focalNode.id,
+                                showQuotes: true,
+                              })
                             }
                             className="hover:underline"
                           >
@@ -1898,13 +1973,13 @@ export function PwitterView({
                         className="h-36 sm:h-44"
                       />
                       <div className="px-4 pb-3">
-                        <div className="-mt-12 flex items-end justify-between">
+                        <div className="relative z-10 -mt-12 flex items-end justify-between">
                           <Avatar
                             handle={u.handle}
                             displayName={u.display_name}
                             role={u.account_role}
                             size="xl"
-                            className="ring-4 ring-black"
+                            className="relative z-10 bg-black ring-4 ring-black"
                           />
                         </div>
 
@@ -1953,13 +2028,20 @@ export function PwitterView({
                         </div>
                       </div>
 
-                      {/* Profile Tabs: Posts | Replies | Media */}
-                      <div className="grid grid-cols-3 border-b border-[#2F3336]">
+                      {/* Profile Tabs: Posts | Replies | Media (+ Likes for own profile) */}
+                      <div
+                        className={`grid border-b border-[#2F3336] ${
+                          isOwnProfile ? "grid-cols-4" : "grid-cols-3"
+                        }`}
+                      >
                         {(
                           [
                             { id: "posts", label: "Posts" },
                             { id: "replies", label: "Replies" },
                             { id: "media", label: "Media" },
+                            ...(isOwnProfile
+                              ? ([{ id: "likes", label: "Likes" }] as const)
+                              : []),
                           ] as const
                         ).map((tab) => {
                           const active = profileTab === tab.id;
@@ -2037,7 +2119,7 @@ export function PwitterView({
               onChange={(e) => {
                 setSearchQuery(e.target.value);
                 if (currentRoute.kind !== "feed") {
-                  setRouteStack([{ kind: "feed" }]);
+                  navigateTo({ kind: "feed" });
                 }
               }}
               placeholder="Search Pwitter"

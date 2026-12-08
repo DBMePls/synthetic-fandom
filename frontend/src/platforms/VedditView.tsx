@@ -24,6 +24,7 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
+  Trash2,
   TrendingUp,
   User as UserIcon,
   UserPlus,
@@ -135,11 +136,24 @@ interface CommentBranchProps {
   busy: boolean;
   getEngagement: (nodeId: string) => { liked?: boolean; disliked?: boolean };
   onVote: (nodeId: string, dir: "up" | "down") => void;
+  onDeleteNode: (nodeId: string) => void;
   onOpenProfile: (userId: string) => void;
   onStartInlineReply: (nodeId: string) => void;
   onCancelInlineReply: () => void;
   onChangeInlineReplyBody: (val: string) => void;
   onSubmitInlineReply: (parentNode: FeedNode) => Promise<void>;
+}
+
+function countDescendants(
+  nodeId: string,
+  childrenByParent: Map<string, FeedNode[]>
+): number {
+  const kids = childrenByParent.get(nodeId) ?? [];
+  let total = kids.length;
+  for (const child of kids) {
+    total += countDescendants(child.id, childrenByParent);
+  }
+  return total;
 }
 
 function CommentBranch({
@@ -157,28 +171,80 @@ function CommentBranch({
   busy,
   getEngagement,
   onVote,
+  onDeleteNode,
   onOpenProfile,
   onStartInlineReply,
   onCancelInlineReply,
   onChangeInlineReplyBody,
   onSubmitInlineReply,
 }: CommentBranchProps) {
-  const [collapsed, setCollapsed] = useState(false);
+  const score = netScore(node);
+  const isModNotice = node.node_type === "mod_notice";
+  const belowThreshold = score <= -3 && !isModNotice;
+  const [collapsed, setCollapsed] = useState<boolean>(belowThreshold);
   const rawChildren = childrenByParent.get(node.id) ?? [];
   const children = useMemo(
     () => sortCommentList(rawChildren, commentSort),
     [rawChildren, commentSort]
   );
+  const descendantCount = useMemo(
+    () => countDescendants(node.id, childrenByParent),
+    [node.id, childrenByParent]
+  );
 
-  const score = netScore(node);
   const eng = getEngagement(node.id);
-  const isModNotice = node.node_type === "mod_notice";
   const isOP = node.author_id === rootAuthorId && !isModNotice;
   const isOfficialAuthor =
     node.author_role === "human_author" || node.node_type === "author_post";
   const isMod = modIdsForSpace.has(node.author_id) || isModNotice;
   const isHighlighted = highlightNodeId === node.id;
   const isReplyingHere = activeInlineReplyId === node.id;
+  const [confirmDel, setConfirmDel] = useState(false);
+  const canDelete = Boolean(
+    selectedAccount && node.author_id === selectedAccount.id && node.status !== "removed"
+  );
+
+  if (collapsed) {
+    return (
+      <div
+        className={`${depth > 0 ? "mt-2" : "mt-2.5"} ${
+          isHighlighted ? "rounded-lg bg-[#FF4500]/10 ring-1 ring-[#FF4500]/40" : ""
+        }`}
+      >
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setCollapsed(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setCollapsed(false);
+            }
+          }}
+          className="flex cursor-pointer flex-wrap items-center gap-2 rounded-md px-1.5 py-1 text-[12px] text-[#818384] transition hover:bg-[#272729]/70 hover:text-[#D7DADC]"
+          title="Click to expand comment thread"
+        >
+          <span className="font-mono text-[11px] font-bold text-[#D7DADC]">[+]</span>
+          <Avatar
+            handle={node.author_handle}
+            displayName={node.author_display_name}
+            role={node.author_role}
+            size="xs"
+          />
+          <span className="font-semibold text-[#D7DADC]">u/{node.author_handle}</span>
+          <span>· {node.sim_timestamp}</span>
+          {belowThreshold && (
+            <span className="italic text-[#818384]">
+              · comment score below threshold ({score})
+            </span>
+          )}
+          <span className="text-[11px] text-[#818384]">
+            ({descendantCount} {descendantCount === 1 ? "child" : "children"})
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -186,12 +252,15 @@ function CommentBranch({
         isHighlighted ? "rounded-lg bg-[#FF4500]/10 p-2 ring-1 ring-[#FF4500]/40" : ""
       }`}
     >
-      <div className="flex gap-2.5">
-        {/* Avatar + Hover-Highlighted Collapsible Thread Rail */}
+      <div className="flex items-stretch gap-2.5">
+        {/* Avatar + Full-Height Wide Clickable Thread-Guide Rail */}
         <div className="flex flex-col items-center">
           <button
             type="button"
-            onClick={() => onOpenProfile(node.author_id)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenProfile(node.author_id);
+            }}
             className="rounded-full transition hover:opacity-85"
           >
             <Avatar
@@ -201,34 +270,41 @@ function CommentBranch({
               size="xs"
             />
           </button>
-          {!collapsed && (
-            <button
-              type="button"
-              onClick={() => setCollapsed(true)}
-              title="Collapse thread"
-              aria-label="Collapse comment thread"
-              className="group mt-1.5 flex w-4 flex-1 justify-center"
-            >
-              <span className="h-full w-[2px] rounded-full bg-[#343536] transition group-hover:bg-[#D7DADC]" />
-            </button>
-          )}
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setCollapsed(true)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setCollapsed(true);
+              }
+            }}
+            title="Collapse comment thread"
+            aria-label="Collapse comment thread"
+            className="group mt-1.5 flex min-h-[16px] w-4 flex-1 cursor-pointer items-stretch justify-center self-stretch"
+          >
+            <span className="w-[2px] rounded-full bg-[#343536] transition group-hover:w-[2.5px] group-hover:bg-[#FF4500]" />
+          </div>
         </div>
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-            {collapsed && (
-              <button
-                type="button"
-                onClick={() => setCollapsed(false)}
-                className="inline-flex items-center gap-0.5 rounded bg-[#272729] px-1.5 py-0.5 text-[10px] font-semibold text-[#D7DADC] hover:bg-[#343536]"
-              >
-                <ChevronRight className="h-3 w-3" />
-                Expand ({children.length + 1})
-              </button>
-            )}
             <button
               type="button"
-              onClick={() => onOpenProfile(node.author_id)}
+              onClick={() => setCollapsed(true)}
+              title="Collapse comment thread"
+              aria-label="Collapse comment thread"
+              className="cursor-pointer rounded px-1 font-mono text-[11px] font-bold text-[#818384] transition hover:bg-[#272729] hover:text-white"
+            >
+              [–]
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenProfile(node.author_id);
+              }}
               className="font-semibold text-[#D7DADC] hover:underline"
             >
               u/{node.author_handle}
@@ -254,62 +330,70 @@ function CommentBranch({
             <StatusPill status={node.status} />
           </div>
 
-          {!collapsed && (
-            <>
-              <div
-                className={`mt-1 whitespace-pre-wrap text-[14px] leading-[1.5] ${
-                  isModNotice
-                    ? "rounded-md border border-emerald-500/40 bg-emerald-950/25 px-3 py-2 text-emerald-100"
-                    : node.status === "removed"
-                      ? "italic text-[#818384]"
-                      : "text-[#D7DADC]"
-                }`}
-              >
-                {isModNotice && (
-                  <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-400">
-                    <ShieldAlert className="h-3.5 w-3.5" />
-                    Moderator Notice
-                  </div>
-                )}
-                {node.payload.body}
-              </div>
-
-              <div className="mt-1.5 flex items-center gap-2 text-[12px] text-[#818384]">
-                <div className="inline-flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={() => onVote(node.id, "up")}
-                    className={`rounded p-0.5 transition hover:bg-[#272729] ${
-                      eng.liked ? "text-[#FF4500]" : "hover:text-[#FF4500]"
-                    }`}
-                    title="Upvote"
-                  >
-                    <ArrowBigUp
-                      className={`h-4 w-4 ${eng.liked ? "fill-[#FF4500]" : ""}`}
-                    />
-                  </button>
-                  <span
-                    className={`min-w-[16px] text-center font-bold ${voteColor(
-                      score,
-                      Boolean(eng.liked),
-                      Boolean(eng.disliked)
-                    )}`}
-                  >
-                    {score}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onVote(node.id, "down")}
-                    className={`rounded p-0.5 transition hover:bg-[#272729] ${
-                      eng.disliked ? "text-[#7193FF]" : "hover:text-[#7193FF]"
-                    }`}
-                    title="Downvote"
-                  >
-                    <ArrowBigDown
-                      className={`h-4 w-4 ${eng.disliked ? "fill-[#7193FF]" : ""}`}
-                    />
-                  </button>
+          <>
+            <div
+              className={`mt-1 whitespace-pre-wrap text-[14px] leading-[1.5] ${
+                isModNotice
+                  ? "rounded-md border border-emerald-500/40 bg-emerald-950/25 px-3 py-2 text-emerald-100"
+                  : node.status === "removed"
+                    ? "italic text-[#818384]"
+                    : "text-[#D7DADC]"
+              }`}
+            >
+              {isModNotice && (
+                <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  Moderator Notice
                 </div>
+              )}
+              {node.payload.body}
+            </div>
+
+            <div className="mt-1.5 flex items-center gap-2 text-[12px] text-[#818384]">
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onVote(node.id, "up");
+                  }}
+                  className={`rounded p-0.5 transition hover:bg-[#272729] ${
+                    eng.liked ? "text-[#FF4500]" : "hover:text-[#FF4500]"
+                  }`}
+                  title="Upvote"
+                >
+                  <ArrowBigUp
+                    className={`h-4 w-4 ${eng.liked ? "fill-[#FF4500]" : ""}`}
+                  />
+                </button>
+                <span
+                  className={`min-w-[16px] text-center font-bold ${voteColor(
+                    score,
+                    Boolean(eng.liked),
+                    Boolean(eng.disliked)
+                  )}`}
+                >
+                  {score}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onVote(node.id, "down");
+                  }}
+                  className={`rounded p-0.5 transition hover:bg-[#272729] ${
+                    eng.disliked ? "text-[#7193FF]" : "hover:text-[#7193FF]"
+                  }`}
+                  title="Downvote"
+                >
+                  <ArrowBigDown
+                    className={`h-4 w-4 ${eng.disliked ? "fill-[#7193FF]" : ""}`}
+                  />
+                </button>
+              </div>
 
                 {!rootLocked && node.status === "active" && !isModNotice && selectedAccount && (
                   <button
@@ -324,6 +408,40 @@ function CommentBranch({
                     <Reply className="h-3.5 w-3.5" />
                     Reply
                   </button>
+                )}
+
+                {canDelete && (
+                  confirmDel ? (
+                    <span className="inline-flex items-center gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteNode(node.id);
+                          setConfirmDel(false);
+                        }}
+                        className="rounded-full bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-500"
+                      >
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDel(false)}
+                        className="text-[#818384] hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDel(true)}
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold text-[#818384] hover:bg-rose-950/60 hover:text-rose-300"
+                      title="Delete comment"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Delete
+                    </button>
+                  )
                 )}
               </div>
 
@@ -368,32 +486,32 @@ function CommentBranch({
                 </form>
               )}
 
-              {children.map((child) => (
-                <CommentBranch
-                  key={child.id}
-                  node={child}
-                  rootAuthorId={rootAuthorId}
-                  childrenByParent={childrenByParent}
-                  commentSort={commentSort}
-                  depth={depth + 1}
-                  rootLocked={rootLocked}
-                  modIdsForSpace={modIdsForSpace}
-                  highlightNodeId={highlightNodeId}
-                  activeInlineReplyId={activeInlineReplyId}
-                  inlineReplyBody={inlineReplyBody}
-                  selectedAccount={selectedAccount}
-                  busy={busy}
-                  getEngagement={getEngagement}
-                  onVote={onVote}
-                  onOpenProfile={onOpenProfile}
-                  onStartInlineReply={onStartInlineReply}
-                  onCancelInlineReply={onCancelInlineReply}
-                  onChangeInlineReplyBody={onChangeInlineReplyBody}
-                  onSubmitInlineReply={onSubmitInlineReply}
-                />
-              ))}
-            </>
-          )}
+            {children.map((child) => (
+              <CommentBranch
+                key={child.id}
+                node={child}
+                rootAuthorId={rootAuthorId}
+                childrenByParent={childrenByParent}
+                commentSort={commentSort}
+                depth={depth + 1}
+                rootLocked={rootLocked}
+                modIdsForSpace={modIdsForSpace}
+                highlightNodeId={highlightNodeId}
+                activeInlineReplyId={activeInlineReplyId}
+                inlineReplyBody={inlineReplyBody}
+                selectedAccount={selectedAccount}
+                busy={busy}
+                getEngagement={getEngagement}
+                onVote={onVote}
+                onDeleteNode={onDeleteNode}
+                onOpenProfile={onOpenProfile}
+                onStartInlineReply={onStartInlineReply}
+                onCancelInlineReply={onCancelInlineReply}
+                onChangeInlineReplyBody={onChangeInlineReplyBody}
+                onSubmitInlineReply={onSubmitInlineReply}
+              />
+            ))}
+          </>
         </div>
       </div>
     </div>
@@ -412,19 +530,43 @@ export function VedditView({
   onSelectTick,
   humanAccounts,
   busy,
-  focusedNodeId,
-  onClearFocusedNode,
+  route,
+  onNavigate,
+  onGoBack,
   onNavigateToNode,
   onEngageNode,
+  onDeleteNode,
   onPostIntervention,
   onCreateBurner,
 }: PlatformViewProps) {
   const defaultSpace = spaces.find((s) => s.is_default) ?? spaces[0] ?? null;
-  const [selectedSpaceId, setSelectedSpaceId] = useState<string>(
-    defaultSpace?.space_id ?? "all"
-  );
-  const [routeStack, setRouteStack] = useState<VedditRoute[]>([{ kind: "feed" }]);
-  const currentRoute = routeStack[routeStack.length - 1];
+
+  const currentRoute: VedditRoute = useMemo(() => {
+    if (route.platformId !== platform.platform_id) return { kind: "feed" };
+    if (route.view === "thread") {
+      return {
+        kind: "thread",
+        threadId: route.threadId,
+        highlightNodeId: route.highlightNodeId,
+      };
+    }
+    if (route.view === "profile") {
+      return { kind: "profile", userId: route.userId };
+    }
+    return { kind: "feed" };
+  }, [route, platform.platform_id]);
+
+  const selectedSpaceId = useMemo(() => {
+    const requested =
+      route.platformId === platform.platform_id && route.view === "feed"
+        ? route.spaceId
+        : undefined;
+    if (requested === "all") return "all";
+    if (requested && spaces.some((s) => s.space_id === requested)) {
+      return requested;
+    }
+    return defaultSpace?.space_id ?? "all";
+  }, [route, platform.platform_id, spaces, defaultSpace]);
 
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [sortMode, setSortMode] = useState<VedditSort>("hot");
@@ -449,9 +591,9 @@ export function VedditView({
   const [inlineReplyBody, setInlineReplyBody] = useState("");
 
   // Profile view state
-  const [profileTab, setProfileTab] = useState<"overview" | "posts" | "comments">(
-    "overview"
-  );
+  const [profileTab, setProfileTab] = useState<
+    "overview" | "posts" | "comments" | "upvoted" | "downvoted"
+  >("overview");
   const [profileData, setProfileData] = useState<UserProfileResponse | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
 
@@ -464,48 +606,56 @@ export function VedditView({
     }
   }, [humanAccounts, selectedAuthorId]);
 
-  useEffect(() => {
-    if (
-      selectedSpaceId !== "all" &&
-      !spaces.some((s) => s.space_id === selectedSpaceId)
-    ) {
-      setSelectedSpaceId(defaultSpace?.space_id ?? "all");
-    }
-  }, [spaces, selectedSpaceId, defaultSpace]);
-
   const selectedAccount: User | null =
     humanAccounts.find((u) => u.id === selectedAuthorId) ?? humanAccounts[0] ?? null;
 
   const engagement = useEngagementStore(project.id, selectedAccount?.id ?? "");
 
-  const navigateTo = useCallback((next: VedditRoute) => {
-    setRouteStack((prev) => [...prev, next]);
-    setActiveInlineReplyId(null);
-    setInlineReplyBody("");
-  }, []);
+  const navigateTo = useCallback(
+    (next: VedditRoute, spaceId?: string) => {
+      setActiveInlineReplyId(null);
+      setInlineReplyBody("");
+      if (next.kind === "feed") {
+        onNavigate({
+          platformId: platform.platform_id,
+          view: "feed",
+          spaceId: spaceId ?? (selectedSpaceId !== defaultSpace?.space_id ? selectedSpaceId : undefined),
+        });
+      } else if (next.kind === "thread") {
+        onNavigate({
+          platformId: platform.platform_id,
+          view: "thread",
+          threadId: next.threadId,
+          highlightNodeId: next.highlightNodeId,
+        });
+      } else {
+        onNavigate({
+          platformId: platform.platform_id,
+          view: "profile",
+          userId: next.userId,
+        });
+      }
+    },
+    [onNavigate, platform.platform_id, selectedSpaceId, defaultSpace?.space_id]
+  );
+
+  const selectSpace = useCallback(
+    (spaceId: string) => {
+      setActiveInlineReplyId(null);
+      setInlineReplyBody("");
+      onNavigate({
+        platformId: platform.platform_id,
+        view: "feed",
+        spaceId,
+      });
+    },
+    [onNavigate, platform.platform_id]
+  );
 
   const goBack = useCallback(() => {
-    setRouteStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : [{ kind: "feed" }]));
     setActiveInlineReplyId(null);
-  }, []);
-
-  // Cross-platform deep-link listener
-  useEffect(() => {
-    if (!focusedNodeId) return;
-    const target = nodes.find(
-      (n) => n.id === focusedNodeId && n.platform_id === platform.platform_id
-    );
-    if (target) {
-      if (selectedSpaceId !== "all" && selectedSpaceId !== target.space_id) {
-        setSelectedSpaceId(target.space_id);
-      }
-      setRouteStack([
-        { kind: "feed" },
-        { kind: "thread", threadId: target.root_id, highlightNodeId: target.id },
-      ]);
-      onClearFocusedNode();
-    }
-  }, [focusedNodeId, nodes, platform.platform_id, selectedSpaceId, onClearFocusedNode]);
+    onGoBack();
+  }, [onGoBack]);
 
   // Load Reddit user profile when on profile route
   useEffect(() => {
@@ -748,8 +898,26 @@ export function VedditView({
     }
   }
 
-  const activeThread =
-    currentRoute.kind === "thread" ? nodesById.get(currentRoute.threadId) ?? null : null;
+  const { activeThread, effectiveHighlightId } = useMemo(() => {
+    if (currentRoute.kind !== "thread") {
+      return { activeThread: null, effectiveHighlightId: undefined };
+    }
+    const target = nodesById.get(currentRoute.threadId) ?? null;
+    if (!target) {
+      return { activeThread: null, effectiveHighlightId: currentRoute.highlightNodeId };
+    }
+    if (target.parent_id !== null) {
+      const root = nodesById.get(target.root_id) ?? target;
+      return {
+        activeThread: root,
+        effectiveHighlightId: currentRoute.highlightNodeId ?? target.id,
+      };
+    }
+    return {
+      activeThread: target,
+      effectiveHighlightId: currentRoute.highlightNodeId,
+    };
+  }, [currentRoute, nodesById]);
   const activeThreadDirectComments = useMemo(() => {
     if (!activeThread) return [];
     const raw = allChildrenByParent.get(activeThread.id) ?? [];
@@ -758,13 +926,27 @@ export function VedditView({
 
   const predictions = zeitgeist?.state.active_predictions ?? [];
 
+  const isOwnProfile = Boolean(
+    selectedAccount && profileData && profileData.user.id === selectedAccount.id
+  );
+
   const profileFilteredNodes = useMemo(() => {
+    if (profileTab === "upvoted") {
+      return [...nodes]
+        .reverse()
+        .filter((n) => Boolean(engagement.allStates[n.id]?.liked));
+    }
+    if (profileTab === "downvoted") {
+      return [...nodes]
+        .reverse()
+        .filter((n) => Boolean(engagement.allStates[n.id]?.disliked));
+    }
     if (!profileData) return [];
     const list = [...profileData.nodes].reverse();
     if (profileTab === "posts") return list.filter((n) => n.parent_id === null);
     if (profileTab === "comments") return list.filter((n) => n.parent_id !== null);
     return list;
-  }, [profileData, profileTab]);
+  }, [profileData, profileTab, nodes, engagement.allStates]);
 
   return (
     <div className="min-h-full w-full bg-[#0B1416] text-[#D7DADC]">
@@ -775,9 +957,9 @@ export function VedditView({
           className="h-14"
         />
         <div className="mx-auto max-w-[1360px] px-4 pb-3">
-          <div className="-mt-6 flex flex-wrap items-end justify-between gap-3">
+          <div className="relative z-10 -mt-6 flex flex-wrap items-end justify-between gap-3">
             <div className="flex items-end gap-3">
-              <div className="rounded-full border-4 border-[#1A1A1B] shadow">
+              <div className="relative z-10 rounded-full bg-[#1A1A1B] ring-4 ring-[#1A1A1B] shadow">
                 <CommunityIcon
                   spaceId={activeSpace?.space_id ?? "veddit:all"}
                   isDefault={!activeSpace || activeSpace.is_default}
@@ -934,10 +1116,7 @@ export function VedditView({
                   <button
                     key={sp.space_id}
                     type="button"
-                    onClick={() => {
-                      setSelectedSpaceId(sp.space_id);
-                      setRouteStack([{ kind: "feed" }]);
-                    }}
+                    onClick={() => selectSpace(sp.space_id)}
                     className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                       selected
                         ? "bg-[#FF4500] text-white"
@@ -953,10 +1132,7 @@ export function VedditView({
               })}
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedSpaceId("all");
-                  setRouteStack([{ kind: "feed" }]);
-                }}
+                onClick={() => selectSpace("all")}
                 className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                   selectedSpaceId === "all"
                     ? "bg-[#FF4500] text-white"
@@ -1002,10 +1178,7 @@ export function VedditView({
             <div className="space-y-1">
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedSpaceId(defaultSpace?.space_id ?? "all");
-                  setRouteStack([{ kind: "feed" }]);
-                }}
+                onClick={() => selectSpace(defaultSpace?.space_id ?? "all")}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
                   currentRoute.kind === "feed" &&
                   selectedSpaceId === defaultSpace?.space_id
@@ -1020,10 +1193,7 @@ export function VedditView({
 
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedSpaceId("all");
-                  setRouteStack([{ kind: "feed" }]);
-                }}
+                onClick={() => selectSpace("all")}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
                   currentRoute.kind === "feed" && selectedSpaceId === "all"
                     ? "bg-[#272729] text-white"
@@ -1051,10 +1221,7 @@ export function VedditView({
                     <button
                       key={sp.space_id}
                       type="button"
-                      onClick={() => {
-                        setSelectedSpaceId(sp.space_id);
-                        setRouteStack([{ kind: "feed" }]);
-                      }}
+                      onClick={() => selectSpace(sp.space_id)}
                       title={sp.display_name}
                       className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition ${
                         active
@@ -1279,7 +1446,7 @@ export function VedditView({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setSelectedSpaceId(thread.space_id);
+                                  selectSpace(thread.space_id);
                                 }}
                                 className="font-bold text-[#D7DADC] hover:underline"
                               >
@@ -1551,7 +1718,7 @@ export function VedditView({
                             type="button"
                             onClick={() => {
                               setActiveFlair(tag);
-                              setRouteStack([{ kind: "feed" }]);
+                              navigateTo({ kind: "feed" });
                             }}
                             className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${flairClass(
                               tag
@@ -1660,6 +1827,23 @@ export function VedditView({
                           {activeThread.metrics.replies_count} Comments
                         </span>
 
+                        {selectedAccount &&
+                          activeThread.author_id === selectedAccount.id &&
+                          activeThread.status !== "removed" && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await onDeleteNode(activeThread.id, selectedAccount.id);
+                                goBack();
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-[#272729] px-3 py-1 font-semibold text-[#818384] hover:bg-rose-950/60 hover:text-rose-300"
+                              title="Delete post"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                          )}
+
                         <span className="ml-auto text-[11px] text-[#818384]">
                           {activeThread.metrics.views.toLocaleString()} views
                         </span>
@@ -1756,13 +1940,16 @@ export function VedditView({
                               depth={0}
                               rootLocked={rootLocked}
                               modIdsForSpace={modSet}
-                              highlightNodeId={currentRoute.highlightNodeId}
+                              highlightNodeId={effectiveHighlightId}
                               activeInlineReplyId={activeInlineReplyId}
                               inlineReplyBody={inlineReplyBody}
                               selectedAccount={selectedAccount}
                               busy={busy}
                               getEngagement={engagement.getState}
                               onVote={handleVote}
+                              onDeleteNode={(nid) =>
+                                selectedAccount && void onDeleteNode(nid, selectedAccount.id)
+                              }
                               onOpenProfile={(uid) =>
                                 navigateTo({ kind: "profile", userId: uid })
                               }
@@ -1829,13 +2016,13 @@ export function VedditView({
                           className="h-28"
                         />
                         <div className="px-4 pb-4">
-                          <div className="-mt-10 flex items-end gap-3">
+                          <div className="relative z-10 -mt-10 flex items-end gap-3">
                             <Avatar
                               handle={u.handle}
                               displayName={u.display_name}
                               role={u.account_role}
                               size="xl"
-                              className="ring-4 ring-[#1A1A1B]"
+                              className="relative z-10 bg-[#1A1A1B] ring-4 ring-[#1A1A1B]"
                             />
                             <div className="pb-1">
                               <div className="flex flex-wrap items-center gap-2">
@@ -1894,13 +2081,19 @@ export function VedditView({
                           )}
                         </div>
 
-                        {/* Tabs: Overview | Posts | Comments */}
-                        <div className="flex border-t border-[#343536] px-2 text-xs font-bold">
+                        {/* Tabs: Overview | Posts | Comments (+ Upvoted | Downvoted for own profile) */}
+                        <div className="flex flex-wrap border-t border-[#343536] px-2 text-xs font-bold">
                           {(
                             [
                               { id: "overview", label: "Overview" },
                               { id: "posts", label: "Posts" },
                               { id: "comments", label: "Comments" },
+                              ...(isOwnProfile
+                                ? ([
+                                    { id: "upvoted", label: "Upvoted" },
+                                    { id: "downvoted", label: "Downvoted" },
+                                  ] as const)
+                                : []),
                             ] as const
                           ).map((tab) => (
                             <button
@@ -1930,6 +2123,7 @@ export function VedditView({
                         <div className="space-y-2.5">
                           {profileFilteredNodes.map((item) => {
                             const score = netScore(item);
+                            const eng = engagement.getState(item.id);
                             const isComment = item.parent_id !== null;
                             return (
                               <article
@@ -1949,10 +2143,60 @@ export function VedditView({
                                   </span>
                                   <span>·</span>
                                   <span>{isComment ? "Comment" : "Post"}</span>
+                                  <span>· u/{item.author_handle}</span>
                                   <span>· {item.sim_timestamp}</span>
-                                  <span className="ml-auto font-bold text-[#FF4500]">
-                                    {score} pts
-                                  </span>
+                                  <div
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="ml-auto inline-flex items-center gap-1 rounded-full bg-[#272729] px-2 py-0.5"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleVote(item.id, "up");
+                                      }}
+                                      className={`rounded p-0.5 ${
+                                        eng.liked
+                                          ? "text-[#FF4500]"
+                                          : "text-[#D7DADC] hover:text-[#FF4500]"
+                                      }`}
+                                      title="Upvote"
+                                    >
+                                      <ArrowBigUp
+                                        className={`h-3.5 w-3.5 ${
+                                          eng.liked ? "fill-[#FF4500]" : ""
+                                        }`}
+                                      />
+                                    </button>
+                                    <span
+                                      className={`font-bold ${voteColor(
+                                        score,
+                                        Boolean(eng.liked),
+                                        Boolean(eng.disliked)
+                                      )}`}
+                                    >
+                                      {score}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleVote(item.id, "down");
+                                      }}
+                                      className={`rounded p-0.5 ${
+                                        eng.disliked
+                                          ? "text-[#7193FF]"
+                                          : "text-[#D7DADC] hover:text-[#7193FF]"
+                                      }`}
+                                      title="Downvote"
+                                    >
+                                      <ArrowBigDown
+                                        className={`h-3.5 w-3.5 ${
+                                          eng.disliked ? "fill-[#7193FF]" : ""
+                                        }`}
+                                      />
+                                    </button>
+                                  </div>
                                 </div>
                                 {item.payload.title && (
                                   <div className="mt-1 text-[15px] font-semibold text-white">
@@ -2006,7 +2250,7 @@ export function VedditView({
               <button
                 type="button"
                 onClick={() => {
-                  setRouteStack([{ kind: "feed" }]);
+                  navigateTo({ kind: "feed" });
                   setComposerOpen(true);
                 }}
                 className="mt-3 w-full rounded-full bg-[#FF4500] py-2 text-xs font-bold text-white transition hover:bg-[#E03D00]"

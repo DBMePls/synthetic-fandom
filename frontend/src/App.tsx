@@ -3,7 +3,12 @@ import {
   ApiError,
   consolidateAftermath,
   createBurner,
+  createDraftsBulk,
   createProject,
+  deleteDraft,
+  deleteHumanNode,
+  deleteLatestChapter,
+  deleteProject,
   engageNode,
   fetchFeed,
   fetchPlatforms,
@@ -12,19 +17,33 @@ import {
   fetchRelationships,
   fetchUsers,
   postIntervention,
+  previewSplitManuscript,
+  publishChapterSilent,
+  publishDraft,
+  publishPostCanon,
+  reorderDrafts,
   resumeTick,
   triggerTimeSkip,
+  updateChapter,
+  updateDraft,
+  updateProject,
   uploadChapter,
   type ChapterDropInput,
   type ContentNodeMetrics,
   type CreateBurnerInput,
   type CreateProjectInput,
+  type DraftSplitPreviewItem,
   type EngageAction,
   type FeedNode,
   type HumanInterventionInput,
   type PlatformDescriptor,
+  type PostCanonInput,
   type Project,
   type ProjectDetailResponse,
+  type PublishDraftInput,
+  type SilentChapterInput,
+  type UpdateChapterInput,
+  type UpdateProjectInput,
   type User,
   type UserRelationship,
 } from "./api/client";
@@ -33,14 +52,19 @@ import { SettingsModal } from "./components/SettingsModal";
 import { WorldClockHeader } from "./components/WorldClockHeader";
 import { ZeitgeistInspector } from "./components/ZeitgeistInspector";
 import { getPlatformView } from "./platforms";
+import {
+  formatRouteHash,
+  parseRouteHash,
+  type AppRoute,
+} from "./utils/router";
 
 export function App() {
   const [platforms, setPlatforms] = useState<PlatformDescriptor[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
-  const [activePlatformId, setActivePlatformId] = useState<string>("");
+  const [route, setRoute] = useState<AppRoute>({ platformId: "", view: "feed" });
   const [selectedTickId, setSelectedTickId] = useState<string>("");
-  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const activePlatformId = route.platformId;
 
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const [feedNodes, setFeedNodes] = useState<FeedNode[]>([]);
@@ -96,7 +120,22 @@ export function App() {
         setPlatforms(plats);
         setProjects(projs);
         if (plats.length > 0) {
-          setActivePlatformId(plats[0].platform_id);
+          const validSet = new Set(plats.map((p) => p.platform_id));
+          const parsed = parseRouteHash(window.location.hash, validSet);
+          const initialRoute: AppRoute = parsed ?? {
+            platformId: plats[0].platform_id,
+            view: "feed",
+          };
+          setRoute(initialRoute);
+          const existingDepth =
+            typeof window.history.state?.appDepth === "number"
+              ? window.history.state.appDepth
+              : 0;
+          window.history.replaceState(
+            { appDepth: existingDepth },
+            "",
+            formatRouteHash(initialRoute)
+          );
         }
         if (projs.length > 0) {
           setSelectedProjectId(projs[0].id);
@@ -120,6 +159,21 @@ export function App() {
       void loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
     }
   }, [selectedProjectId, activePlatformId, selectedTickId, loadWorkspace]);
+
+  useEffect(() => {
+    if (platforms.length === 0) return;
+    const validSet = new Set(platforms.map((p) => p.platform_id));
+    const onPopState = () => {
+      const parsed = parseRouteHash(window.location.hash, validSet);
+      if (parsed) {
+        setRoute(parsed);
+      } else {
+        setRoute({ platformId: platforms[0].platform_id, view: "feed" });
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [platforms]);
 
   async function handleCreateProject(input: CreateProjectInput) {
     setBusy(true);
@@ -265,11 +319,285 @@ export function App() {
     }
   }
 
-  const handleNavigateToNode = useCallback((platformId: string, nodeId: string) => {
-    setSelectedTickId("");
-    setFocusedNodeId(nodeId);
-    setActivePlatformId(platformId);
-  }, []);
+  async function handleUpdateProject(input: UpdateProjectInput) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await updateProject(selectedProjectId, input);
+      const updatedList = await fetchProjects();
+      setProjects(updatedList);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to update project");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteProject() {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await deleteProject(selectedProjectId);
+      const updatedList = await fetchProjects();
+      setProjects(updatedList);
+      setSelectedTickId("");
+      setFailedTick(null);
+      if (updatedList.length > 0) {
+        setSelectedProjectId(updatedList[0].id);
+      } else {
+        setSelectedProjectId("");
+        setDetail(null);
+        setFeedNodes([]);
+        setUsers([]);
+        setRelationships([]);
+      }
+      setChapterDrawerOpen(false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to delete project");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePublishChapterSilent(input: SilentChapterInput) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await publishChapterSilent(selectedProjectId, input);
+      const updatedList = await fetchProjects();
+      setProjects(updatedList);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Silent publish failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUpdateChapter(chapterNum: number, input: UpdateChapterInput) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await updateChapter(selectedProjectId, chapterNum, input);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to update chapter");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteLatestChapter() {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await deleteLatestChapter(selectedProjectId);
+      const updatedList = await fetchProjects();
+      setProjects(updatedList);
+      setSelectedTickId("");
+      await loadWorkspace(selectedProjectId, activePlatformId, "");
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to rewind chapter");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePreviewSplit(
+    rawText: string,
+    delimiterRegex?: string
+  ): Promise<DraftSplitPreviewItem[]> {
+    if (!selectedProjectId) return [];
+    setErrorBanner(null);
+    try {
+      const res = await previewSplitManuscript(
+        selectedProjectId,
+        rawText,
+        delimiterRegex
+      );
+      return res.chapters;
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to split manuscript");
+      return [];
+    }
+  }
+
+  async function handleCreateDraftsBulk(items: DraftSplitPreviewItem[]) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await createDraftsBulk(selectedProjectId, items);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to queue drafts");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUpdateDraft(draftId: string, input: UpdateChapterInput) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await updateDraft(selectedProjectId, draftId, input);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to update draft");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteDraft(draftId: string) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await deleteDraft(selectedProjectId, draftId);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to delete draft");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReorderDrafts(draftIds: string[]) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      await reorderDrafts(selectedProjectId, draftIds);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to reorder drafts");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePublishDraft(draftId: string, input: PublishDraftInput) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    setFailedTick(null);
+    try {
+      await publishDraft(selectedProjectId, draftId, input);
+      const updatedList = await fetchProjects();
+      setProjects(updatedList);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      if (err instanceof ApiError && err.tickId) {
+        setFailedTick({
+          tickId: err.tickId,
+          stage: err.stage,
+          message: err.message,
+        });
+      }
+      setErrorBanner(err instanceof Error ? err.message : "Failed to publish draft");
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePublishPostCanon(input: PostCanonInput) {
+    if (!selectedProjectId) return;
+    setBusy(true);
+    setErrorBanner(null);
+    setFailedTick(null);
+    try {
+      await publishPostCanon(selectedProjectId, input);
+      const updatedList = await fetchProjects();
+      setProjects(updatedList);
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } catch (err) {
+      if (err instanceof ApiError && err.tickId) {
+        setFailedTick({
+          tickId: err.tickId,
+          stage: err.stage,
+          message: err.message,
+        });
+      }
+      setErrorBanner(err instanceof Error ? err.message : "Post-Canon publish failed");
+      await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const handleDeleteNode = useCallback(
+    async (nodeId: string, actorId: string) => {
+      if (!selectedProjectId) return;
+      setBusy(true);
+      setErrorBanner(null);
+      try {
+        await deleteHumanNode(selectedProjectId, nodeId, actorId);
+        await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "Failed to delete post");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [selectedProjectId, activePlatformId, selectedTickId, loadWorkspace]
+  );
+
+  const handleNavigate = useCallback(
+    (next: AppRoute, options?: { clearTickFilter?: boolean }) => {
+      if (options?.clearTickFilter) {
+        setSelectedTickId("");
+      }
+      const nextHash = formatRouteHash(next);
+      if (window.location.hash !== nextHash) {
+        const curDepth =
+          typeof window.history.state?.appDepth === "number"
+            ? window.history.state.appDepth
+            : 0;
+        window.history.pushState({ appDepth: curDepth + 1 }, "", nextHash);
+      }
+      setRoute(next);
+    },
+    []
+  );
+
+  const handleGoBack = useCallback(() => {
+    const curDepth =
+      typeof window.history.state?.appDepth === "number"
+        ? window.history.state.appDepth
+        : 0;
+    if (curDepth > 0) {
+      window.history.back();
+    } else if (route.platformId) {
+      handleNavigate({ platformId: route.platformId, view: "feed" });
+    }
+  }, [route.platformId, handleNavigate]);
+
+  const handleNavigateToNode = useCallback(
+    (platformId: string, nodeId: string) => {
+      const targetPlat = platforms.find((p) => p.platform_id === platformId);
+      if (targetPlat?.topology === "nested_tree") {
+        handleNavigate(
+          { platformId, view: "thread", threadId: nodeId },
+          { clearTickFilter: true }
+        );
+      } else {
+        handleNavigate(
+          { platformId, view: "post", nodeId },
+          { clearTickFilter: true }
+        );
+      }
+    },
+    [platforms, handleNavigate]
+  );
 
   const handleEngageNode = useCallback(
     async (
@@ -350,10 +678,14 @@ export function App() {
         onSelectProject={(id) => {
           setSelectedProjectId(id);
           setSelectedTickId("");
-          setFocusedNodeId(null);
           setFailedTick(null);
+          if (route.platformId) {
+            handleNavigate({ platformId: route.platformId, view: "feed" });
+          }
         }}
-        onSelectPlatform={setActivePlatformId}
+        onSelectPlatform={(pid) =>
+          handleNavigate({ platformId: pid, view: "feed" })
+        }
         onOpenNewProject={() => {
           setDrawerInitialNew(true);
           setChapterDrawerOpen(true);
@@ -416,23 +748,26 @@ export function App() {
             onSelectTick={setSelectedTickId}
             humanAccounts={detail.human_accounts ?? []}
             busy={busy}
-            focusedNodeId={focusedNodeId}
-            onClearFocusedNode={() => setFocusedNodeId(null)}
+            route={route}
+            onNavigate={handleNavigate}
+            onGoBack={handleGoBack}
             onNavigateToNode={handleNavigateToNode}
             onEngageNode={handleEngageNode}
+            onDeleteNode={handleDeleteNode}
             onPostIntervention={handlePostIntervention}
             onCreateBurner={handleCreateBurner}
           />
         ) : null}
       </div>
 
-      {/* Left Slide-Over Drawer: Projects & Chapters */}
+      {/* Left Slide-Over Drawer: Author Studio */}
       <ChapterDrawer
         open={chapterDrawerOpen}
         initialShowNewProject={drawerInitialNew}
         projects={projects}
         selectedProject={detail?.project ?? null}
         chapters={detail?.chapters ?? []}
+        drafts={detail?.drafts ?? []}
         failedTick={failedTick}
         latestFailedTick={latestFailedTick}
         busy={busy}
@@ -440,11 +775,25 @@ export function App() {
         onSelectProject={(id) => {
           setSelectedProjectId(id);
           setSelectedTickId("");
-          setFocusedNodeId(null);
           setFailedTick(null);
+          if (route.platformId) {
+            handleNavigate({ platformId: route.platformId, view: "feed" });
+          }
         }}
         onCreateProject={handleCreateProject}
+        onUpdateProject={handleUpdateProject}
+        onDeleteProject={handleDeleteProject}
         onUploadChapter={handleUploadChapter}
+        onPublishChapterSilent={handlePublishChapterSilent}
+        onUpdateChapter={handleUpdateChapter}
+        onDeleteLatestChapter={handleDeleteLatestChapter}
+        onPreviewSplit={handlePreviewSplit}
+        onCreateDraftsBulk={handleCreateDraftsBulk}
+        onUpdateDraft={handleUpdateDraft}
+        onDeleteDraft={handleDeleteDraft}
+        onReorderDrafts={handleReorderDrafts}
+        onPublishDraft={handlePublishDraft}
+        onPublishPostCanon={handlePublishPostCanon}
         onResumeTick={handleResumeTick}
       />
 

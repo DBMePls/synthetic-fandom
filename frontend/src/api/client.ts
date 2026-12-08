@@ -101,6 +101,60 @@ export interface Chapter {
   published_sim_day: number;
 }
 
+export interface ChapterDraft {
+  id: string;
+  project_id: string;
+  order_index: number;
+  title: string;
+  raw_text: string;
+  word_count: number;
+  author_note: string;
+  created_at: string | null;
+}
+
+export interface DraftSplitPreviewItem {
+  title: string;
+  raw_text: string;
+  word_count: number;
+  author_note: string;
+}
+
+export interface UpdateProjectInput {
+  title?: string;
+  fandom_context?: string;
+  scale_preset?: ScalePreset;
+}
+
+export interface UpdateChapterInput {
+  title?: string;
+  raw_text?: string;
+  author_note?: string;
+}
+
+export interface SilentChapterInput {
+  title: string;
+  raw_text: string;
+  author_note?: string;
+  days_since_last_chapter_override?: number | null;
+}
+
+export interface PublishDraftInput {
+  simulate?: boolean;
+  days_since_last_chapter_override?: number | null;
+  advance_clock?: boolean;
+}
+
+export interface PostCanonInput {
+  draft_ids?: string[] | null;
+  days_between_chapters?: number;
+}
+
+export interface DeleteNodeResponse {
+  deleted: boolean;
+  mode: "hard" | "soft_removed";
+  node_id: string;
+}
+
 export interface TickMetadata {
   days_since_last_chapter: number;
   cadence_trend: string;
@@ -369,6 +423,7 @@ export interface ProjectDetailResponse {
   project: Project;
   spaces: Space[];
   chapters: Chapter[];
+  drafts: ChapterDraft[];
   zeitgeist: ZeitgeistRecord | null;
   eras: FandomEra[];
   ticks: SimulationTick[];
@@ -616,4 +671,167 @@ export function fetchUserProfile(
   return requestJson<UserProfileResponse>(
     `/api/projects/${projectId}/users/${userId}/profile${suffix}`
   );
+}
+
+export function updateProject(
+  projectId: string,
+  input: UpdateProjectInput
+): Promise<Project> {
+  return requestJson<Project>(`/api/projects/${projectId}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteProject(
+  projectId: string
+): Promise<{ deleted: boolean; project_id: string }> {
+  return requestJson<{ deleted: boolean; project_id: string }>(
+    `/api/projects/${projectId}`,
+    { method: "DELETE" }
+  );
+}
+
+export function publishChapterSilent(
+  projectId: string,
+  input: SilentChapterInput
+): Promise<{ project: Project | null; chapter: Chapter }> {
+  return requestJson<{ project: Project | null; chapter: Chapter }>(
+    `/api/projects/${projectId}/chapters/silent`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function updateChapter(
+  projectId: string,
+  chapterNum: number,
+  input: UpdateChapterInput
+): Promise<Chapter> {
+  return requestJson<Chapter>(
+    `/api/projects/${projectId}/chapters/${chapterNum}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteLatestChapter(
+  projectId: string
+): Promise<{ deleted_chapter_num: number; deleted_nodes_count: number; project: Project }> {
+  return requestJson<{
+    deleted_chapter_num: number;
+    deleted_nodes_count: number;
+    project: Project;
+  }>(`/api/projects/${projectId}/chapters/latest`, { method: "DELETE" });
+}
+
+export function deleteHumanNode(
+  projectId: string,
+  nodeId: string,
+  actorId: string
+): Promise<DeleteNodeResponse> {
+  return requestJson<DeleteNodeResponse>(
+    `/api/projects/${projectId}/nodes/${nodeId}?actor_id=${encodeURIComponent(actorId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function previewSplitManuscript(
+  projectId: string,
+  rawText: string,
+  delimiterRegex?: string
+): Promise<{ chapters: DraftSplitPreviewItem[] }> {
+  return requestJson<{ chapters: DraftSplitPreviewItem[] }>(
+    `/api/projects/${projectId}/drafts/preview-split`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        raw_text: rawText,
+        delimiter_regex: delimiterRegex || null,
+      }),
+    }
+  );
+}
+
+export function createDraftsBulk(
+  projectId: string,
+  drafts: { title: string; raw_text: string; author_note?: string }[]
+): Promise<ChapterDraft[]> {
+  return requestJson<ChapterDraft[]>(`/api/projects/${projectId}/drafts`, {
+    method: "POST",
+    body: JSON.stringify({ drafts }),
+  });
+}
+
+export function updateDraft(
+  projectId: string,
+  draftId: string,
+  input: UpdateChapterInput
+): Promise<ChapterDraft> {
+  return requestJson<ChapterDraft>(
+    `/api/projects/${projectId}/drafts/${draftId}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteDraft(
+  projectId: string,
+  draftId: string
+): Promise<{ deleted: boolean; draft_id: string }> {
+  return requestJson<{ deleted: boolean; draft_id: string }>(
+    `/api/projects/${projectId}/drafts/${draftId}`,
+    { method: "DELETE" }
+  );
+}
+
+export function reorderDrafts(
+  projectId: string,
+  draftIds: string[]
+): Promise<ChapterDraft[]> {
+  return requestJson<ChapterDraft[]>(`/api/projects/${projectId}/drafts/reorder`, {
+    method: "PUT",
+    body: JSON.stringify({ draft_ids: draftIds }),
+  });
+}
+
+export function publishDraft(
+  projectId: string,
+  draftId: string,
+  input: PublishDraftInput
+): Promise<{ project: Project | null; chapter: Chapter | null; tick: SimulationTick | null }> {
+  return requestJson<{
+    project: Project | null;
+    chapter: Chapter | null;
+    tick: SimulationTick | null;
+  }>(`/api/projects/${projectId}/drafts/${draftId}/publish`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function publishPostCanon(
+  projectId: string,
+  input: PostCanonInput
+): Promise<{
+  project: Project | null;
+  silent_chapters: Chapter[];
+  final_chapter: Chapter | null;
+  tick: SimulationTick;
+}> {
+  return requestJson<{
+    project: Project | null;
+    silent_chapters: Chapter[];
+    final_chapter: Chapter | null;
+    tick: SimulationTick;
+  }>(`/api/projects/${projectId}/drafts/post-canon`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }

@@ -12,6 +12,7 @@ from backend.core.models import (
     CANONICAL_STAGES,
     AccountRole,
     Chapter,
+    ChapterDraft,
     ChapterMetrics,
     ContentNode,
     ContentNodeMetrics,
@@ -171,6 +172,20 @@ CREATE TABLE IF NOT EXISTS fandom_eras (
     sim_day_range TEXT NOT NULL,
     summary TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS chapter_drafts (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    order_index INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    raw_text TEXT NOT NULL,
+    word_count INTEGER NOT NULL,
+    author_note TEXT DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_chapter_drafts_project_order
+    ON chapter_drafts(project_id, order_index ASC);
 """
 
 
@@ -282,6 +297,19 @@ class Database:
             signals=StorySignals.model_validate_json(row["signals_json"] or "{}"),
             metrics=ChapterMetrics.model_validate_json(row["metrics_json"] or "{}"),
             published_sim_day=row["published_sim_day"],
+        )
+
+    @staticmethod
+    def _row_to_chapter_draft(row: sqlite3.Row) -> ChapterDraft:
+        return ChapterDraft(
+            id=row["id"],
+            project_id=row["project_id"],
+            order_index=row["order_index"],
+            title=row["title"],
+            raw_text=row["raw_text"],
+            word_count=row["word_count"],
+            author_note=row["author_note"],
+            created_at=row["created_at"],
         )
 
     @staticmethod
@@ -1731,3 +1759,680 @@ class Database:
                 (project_id,),
             ).fetchall()
             return [self._row_to_era(r) for r in rows]
+
+    # -----------------------------------------------------------------------
+    # Author Studio: Chapter Drafts Queue & Safe Edit / Delete / Rewind
+    # -----------------------------------------------------------------------
+
+    def create_chapter_drafts_bulk(
+        self, project_id: str, drafts: list[dict[str, Any]]
+    ) -> list[ChapterDraft]:
+        if not drafts:
+            return []
+        with self.transaction() as conn:
+            proj_row = conn.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if proj_row is None:
+                raise KeyError(f"Unknown project_id: {project_id!r}")
+            row_max = conn.execute(
+                "SELECT COALESCE(MAX(order_index), -1) AS max_idx FROM chapter_drafts WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            next_idx = int(row_max["max_idx"]) + 1
+            created_ids: list[str] = []
+            for item in drafts:
+                title = str(item.get("title", "")).strip()
+                raw_text = str(item.get("raw_text", "")).strip()
+                author_note = str(item.get("author_note", "") or "").strip()
+                if not title or not raw_text:
+                    raise ValueError("Each draft must have a non-empty title and raw_text")
+                did = _new_id()
+                wc = len(raw_text.split())
+                conn.execute(
+                    """
+                    INSERT INTO chapter_drafts (
+                        id, project_id, order_index, title, raw_text, word_count, author_note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (did, project_id, next_idx, title, raw_text, wc, author_note),
+                )
+                created_ids.append(did)
+                next_idx += 1
+
+            placeholders = ",".join("?" for _ in created_ids)
+            rows = conn.execute(
+                f"SELECT * FROM chapter_drafts WHERE id IN ({placeholders}) ORDER BY order_index ASC",
+                created_ids,
+            ).fetchall()
+            return [self._row_to_chapter_draft(r) for r in rows]
+
+    def list_chapter_drafts(self, project_id: str) -> list[ChapterDraft]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM chapter_drafts
+                WHERE project_id = ?
+                ORDER BY order_index ASC, rowid ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_chapter_draft(r) for r in rows]
+
+    def get_chapter_draft(
+        self, project_id: str, draft_id: str
+    ) -> ChapterDraft | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chapter_drafts WHERE project_id = ? AND id = ?",
+                (project_id, draft_id),
+            ).fetchone()
+            return self._row_to_chapter_draft(row) if row else None
+
+    def update_chapter_draft(
+        self,
+        project_id: str,
+        draft_id: str,
+        *,
+        title: str | None = None,
+        raw_text: str | None = None,
+        author_note: str | None = None,
+    ) -> ChapterDraft:
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM chapter_drafts WHERE project_id = ? AND id = ?",
+                (project_id, draft_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown draft ({project_id!r}, {draft_id!r})")
+            existing = self._row_to_chapter_draft(row)
+            new_title = existing.title if title is None else title.strip()
+            new_text = existing.raw_text if raw_text is None else raw_text.strip()
+            new_note = existing.author_note if author_note is None else author_note.strip()
+            if not new_title or not new_text:
+                raise ValueError("Draft title and raw_text must be non-empty")
+            new_wc = len(new_text.split())
+            conn.execute(
+                """
+                UPDATE chapter_drafts
+                SET title = ?, raw_text = ?, word_count = ?, author_note = ?
+                WHERE project_id = ? AND id = ?
+                """,
+                (new_title, new_text, new_wc, new_note, project_id, draft_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM chapter_drafts WHERE project_id = ? AND id = ?",
+                (project_id, draft_id),
+            ).fetchone()
+            return self._row_to_chapter_draft(updated)
+
+    def delete_chapter_draft(self, project_id: str, draft_id: str) -> None:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM chapter_drafts WHERE project_id = ? AND id = ?",
+                (project_id, draft_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Unknown draft ({project_id!r}, {draft_id!r})")
+
+    def reorder_chapter_drafts(
+        self, project_id: str, ordered_draft_ids: list[str]
+    ) -> list[ChapterDraft]:
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM chapter_drafts WHERE project_id = ?", (project_id,)
+            ).fetchall()
+            existing_ids = {r["id"] for r in rows}
+            if len(ordered_draft_ids) != len(existing_ids) or set(ordered_draft_ids) != existing_ids:
+                raise ValueError(
+                    "ordered_draft_ids must contain every draft id in the project exactly once"
+                )
+            for idx, did in enumerate(ordered_draft_ids):
+                conn.execute(
+                    "UPDATE chapter_drafts SET order_index = ? WHERE project_id = ? AND id = ?",
+                    (idx, project_id, did),
+                )
+            updated_rows = conn.execute(
+                "SELECT * FROM chapter_drafts WHERE project_id = ? ORDER BY order_index ASC",
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_chapter_draft(r) for r in updated_rows]
+
+    def update_project(
+        self,
+        project_id: str,
+        *,
+        title: str | None = None,
+        fandom_context: str | None = None,
+        scale_preset: ScalePreset | None = None,
+    ) -> Project:
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown project_id: {project_id!r}")
+            existing = self._row_to_project(row)
+            new_title = existing.title if title is None else title.strip()
+            if not new_title:
+                raise ValueError("Project title must be non-empty")
+            new_context = (
+                existing.fandom_context
+                if fandom_context is None
+                else fandom_context.strip()
+            )
+            new_scale = existing.scale_preset if scale_preset is None else scale_preset
+            new_dynamics = existing.dynamics
+            if (
+                scale_preset is not None
+                and scale_preset != existing.scale_preset
+                and existing.last_chapter_num == 0
+            ):
+                new_dynamics = default_dynamics_for_scale(new_scale)
+
+            conn.execute(
+                """
+                UPDATE projects
+                SET title = ?, fandom_context = ?, scale_preset = ?, dynamics_json = ?
+                WHERE id = ?
+                """,
+                (
+                    new_title,
+                    new_context,
+                    new_scale,
+                    new_dynamics.model_dump_json(),
+                    project_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            return self._row_to_project(updated)
+
+    def delete_project(self, project_id: str) -> None:
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown project_id: {project_id!r}")
+
+            # Delete content_nodes children-first to respect self-referencing FKs
+            while True:
+                cur = conn.execute(
+                    """
+                    DELETE FROM content_nodes
+                    WHERE project_id = ?
+                      AND id NOT IN (
+                          SELECT parent_id FROM content_nodes
+                          WHERE project_id = ? AND parent_id IS NOT NULL
+                      )
+                      AND id NOT IN (
+                          SELECT root_id FROM content_nodes
+                          WHERE project_id = ? AND root_id IS NOT NULL AND root_id != id
+                      )
+                    """,
+                    (project_id, project_id, project_id),
+                )
+                if cur.rowcount == 0:
+                    break
+            conn.execute("DELETE FROM content_nodes WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM simulation_ticks WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM user_relationships WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM fandom_eras WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM zeitgeist_state WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM users WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM spaces WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM chapters WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM chapter_drafts WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+
+    def update_chapter(
+        self,
+        project_id: str,
+        chapter_num: int,
+        *,
+        title: str | None = None,
+        raw_text: str | None = None,
+        author_note: str | None = None,
+    ) -> Chapter:
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM chapters WHERE project_id = ? AND chapter_num = ?",
+                (project_id, chapter_num),
+            ).fetchone()
+            if row is None:
+                raise KeyError(
+                    f"Unknown chapter ({project_id!r}, chapter_num={chapter_num})"
+                )
+            existing = self._row_to_chapter(row)
+            new_title = existing.title if title is None else title.strip()
+            new_text = existing.raw_text if raw_text is None else raw_text.strip()
+            new_note = (
+                existing.author_note if author_note is None else author_note.strip()
+            )
+            if not new_title or not new_text:
+                raise ValueError("Chapter title and raw_text must be non-empty")
+            new_wc = len(new_text.split())
+            conn.execute(
+                """
+                UPDATE chapters
+                SET title = ?, raw_text = ?, word_count = ?, author_note = ?
+                WHERE project_id = ? AND chapter_num = ?
+                """,
+                (new_title, new_text, new_wc, new_note, project_id, chapter_num),
+            )
+            updated = conn.execute(
+                "SELECT * FROM chapters WHERE project_id = ? AND chapter_num = ?",
+                (project_id, chapter_num),
+            ).fetchone()
+            return self._row_to_chapter(updated)
+
+    def publish_chapter_silent_tx(
+        self,
+        project_id: str,
+        *,
+        title: str,
+        raw_text: str,
+        author_note: str = "",
+        days_since_last_chapter_override: int | None = None,
+    ) -> Chapter:
+        clean_title = title.strip()
+        clean_text = raw_text.strip()
+        clean_note = author_note.strip()
+        if not clean_title or not clean_text:
+            raise ValueError("Chapter title and raw_text must be non-empty")
+        with self.transaction() as conn:
+            proj_row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if proj_row is None:
+                raise KeyError(f"Unknown project_id: {project_id!r}")
+            project = self._row_to_project(proj_row)
+            next_ch_num = project.last_chapter_num + 1
+            if next_ch_num == 1:
+                pub_day = project.sim_day
+            elif days_since_last_chapter_override is not None:
+                pub_day = max(
+                    project.sim_day,
+                    project.last_chapter_sim_day + max(0, days_since_last_chapter_override),
+                )
+            else:
+                pub_day = project.sim_day
+
+            cid = _new_id()
+            wc = len(clean_text.split())
+            chapter = Chapter(
+                id=cid,
+                project_id=project_id,
+                chapter_num=next_ch_num,
+                title=clean_title,
+                raw_text=clean_text,
+                word_count=wc,
+                author_note=clean_note,
+                signals=StorySignals(),
+                metrics=ChapterMetrics(),
+                published_sim_day=pub_day,
+            )
+            conn.execute(
+                """
+                INSERT INTO chapters (
+                    id, project_id, chapter_num, title, raw_text, word_count,
+                    author_note, signals_json, metrics_json, published_sim_day
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    chapter.id,
+                    chapter.project_id,
+                    chapter.chapter_num,
+                    chapter.title,
+                    chapter.raw_text,
+                    chapter.word_count,
+                    chapter.author_note,
+                    chapter.signals.model_dump_json(),
+                    chapter.metrics.model_dump_json(),
+                    chapter.published_sim_day,
+                ),
+            )
+            new_sim_day = max(project.sim_day, pub_day)
+            conn.execute(
+                """
+                UPDATE projects
+                SET sim_day = ?, last_chapter_num = ?, last_chapter_sim_day = ?
+                WHERE id = ?
+                """,
+                (new_sim_day, next_ch_num, pub_day, project_id),
+            )
+            return chapter
+
+    def delete_latest_chapter(self, project_id: str) -> dict[str, Any]:
+        with self.transaction() as conn:
+            proj_row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if proj_row is None:
+                raise KeyError(f"Unknown project_id: {project_id!r}")
+            project = self._row_to_project(proj_row)
+            if project.last_chapter_num <= 0:
+                raise ValueError("No published chapters to rewind")
+
+            target_ch_num = project.last_chapter_num
+            tick_rows = conn.execute(
+                """
+                SELECT id FROM simulation_ticks
+                WHERE project_id = ? AND chapter_num = ?
+                """,
+                (project_id, target_ch_num),
+            ).fetchall()
+            tick_ids = [r["id"] for r in tick_rows]
+
+            delete_node_ids: set[str] = set()
+            if tick_ids:
+                ph = ",".join("?" for _ in tick_ids)
+                seed_rows = conn.execute(
+                    f"SELECT id FROM content_nodes WHERE project_id = ? AND tick_id IN ({ph})",
+                    [project_id, *tick_ids],
+                ).fetchall()
+                delete_node_ids = {r["id"] for r in seed_rows}
+
+            # Expand to any descendant nodes referencing nodes in delete_node_ids
+            if delete_node_ids:
+                all_proj_nodes = conn.execute(
+                    "SELECT id, parent_id, root_id FROM content_nodes WHERE project_id = ?",
+                    (project_id,),
+                ).fetchall()
+                changed = True
+                while changed:
+                    changed = False
+                    for nr in all_proj_nodes:
+                        nid = nr["id"]
+                        if nid in delete_node_ids:
+                            continue
+                        if (
+                            nr["parent_id"] in delete_node_ids
+                            or nr["root_id"] in delete_node_ids
+                        ):
+                            delete_node_ids.add(nid)
+                            changed = True
+
+                del_list = list(delete_node_ids)
+                ph_del = ",".join("?" for _ in del_list)
+                while True:
+                    cur = conn.execute(
+                        f"""
+                        DELETE FROM content_nodes
+                        WHERE project_id = ?
+                          AND id IN ({ph_del})
+                          AND id NOT IN (
+                              SELECT parent_id FROM content_nodes
+                              WHERE project_id = ? AND parent_id IS NOT NULL
+                          )
+                          AND id NOT IN (
+                              SELECT root_id FROM content_nodes
+                              WHERE project_id = ? AND root_id IS NOT NULL AND root_id != id
+                          )
+                        """,
+                        [project_id, *del_list, project_id, project_id],
+                    )
+                    if cur.rowcount == 0:
+                        break
+                conn.execute(
+                    f"DELETE FROM content_nodes WHERE project_id = ? AND id IN ({ph_del})",
+                    [project_id, *del_list],
+                )
+
+            if tick_ids:
+                ph_t = ",".join("?" for _ in tick_ids)
+                conn.execute(
+                    f"DELETE FROM simulation_ticks WHERE project_id = ? AND id IN ({ph_t})",
+                    [project_id, *tick_ids],
+                )
+
+            conn.execute(
+                "DELETE FROM chapters WHERE project_id = ? AND chapter_num = ?",
+                (project_id, target_ch_num),
+            )
+
+            new_last_ch = target_ch_num - 1
+            if new_last_ch == 0:
+                # Remove sim users with no remaining content_nodes and clamp any survivors to osmosis_only
+                sim_rows = conn.execute(
+                    "SELECT * FROM users WHERE project_id = ? AND account_role = 'sim'",
+                    (project_id,),
+                ).fetchall()
+                referenced_authors = {
+                    r["author_id"]
+                    for r in conn.execute(
+                        "SELECT DISTINCT author_id FROM content_nodes WHERE project_id = ?",
+                        (project_id,),
+                    ).fetchall()
+                }
+                for srow in sim_rows:
+                    uid = srow["id"]
+                    if uid not in referenced_authors:
+                        conn.execute(
+                            """
+                            DELETE FROM user_relationships
+                            WHERE project_id = ? AND (user_a_id = ? OR user_b_id = ?)
+                            """,
+                            (project_id, uid, uid),
+                        )
+                        conn.execute(
+                            "DELETE FROM users WHERE project_id = ? AND id = ?",
+                            (project_id, uid),
+                        )
+                    else:
+                        u = self._row_to_user(srow)
+                        att = u.reading_state.attention if u.reading_state else 0.5
+                        clean_rs = ReadingState(
+                            status="osmosis_only", last_chapter_read=0, attention=att
+                        )
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET joined_chapter = 0, reading_state_json = ?
+                            WHERE project_id = ? AND id = ?
+                            """,
+                            (clean_rs.model_dump_json(), project_id, uid),
+                        )
+
+                fresh_dyn = default_dynamics_for_scale(project.scale_preset)
+                fresh_hist = HistoricalSignals()
+                fresh_zg = ZeitgeistState()
+                conn.execute("DELETE FROM fandom_eras WHERE project_id = ?", (project_id,))
+                conn.execute(
+                    """
+                    UPDATE zeitgeist_state
+                    SET updated_sim_day = 0, state_json = ?
+                    WHERE project_id = ?
+                    """,
+                    (fresh_zg.model_dump_json(), project_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE projects
+                    SET sim_day = 0, last_chapter_num = 0, last_chapter_sim_day = 0,
+                        dynamics_json = ?, historical_signals_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        fresh_dyn.model_dump_json(),
+                        fresh_hist.model_dump_json(),
+                        project_id,
+                    ),
+                )
+            else:
+                prev_ch_row = conn.execute(
+                    "SELECT published_sim_day FROM chapters WHERE project_id = ? AND chapter_num = ?",
+                    (project_id, new_last_ch),
+                ).fetchone()
+                prev_pub_day = int(prev_ch_row["published_sim_day"]) if prev_ch_row else 0
+                latest_tick_row = conn.execute(
+                    """
+                    SELECT MAX(sim_day) AS max_day FROM simulation_ticks
+                    WHERE project_id = ? AND status = 'completed'
+                    """,
+                    (project_id,),
+                ).fetchone()
+                latest_tick_day = (
+                    int(latest_tick_row["max_day"])
+                    if latest_tick_row and latest_tick_row["max_day"] is not None
+                    else prev_pub_day
+                )
+                restored_sim_day = max(prev_pub_day, latest_tick_day)
+                conn.execute(
+                    """
+                    UPDATE projects
+                    SET sim_day = ?, last_chapter_num = ?, last_chapter_sim_day = ?
+                    WHERE id = ?
+                    """,
+                    (restored_sim_day, new_last_ch, prev_pub_day, project_id),
+                )
+
+                # Clamp every sim user's reading_state and joined_chapter to <= new_last_ch
+                sim_rows = conn.execute(
+                    "SELECT * FROM users WHERE project_id = ? AND account_role = 'sim'",
+                    (project_id,),
+                ).fetchall()
+                for srow in sim_rows:
+                    u = self._row_to_user(srow)
+                    new_joined = min(u.joined_chapter, new_last_ch)
+                    if u.reading_state is not None:
+                        rs = u.reading_state
+                        if rs.status == "caught_up":
+                            new_rs = ReadingState(
+                                status="caught_up",
+                                last_chapter_read=new_last_ch,
+                                attention=rs.attention,
+                            )
+                        elif rs.status == "behind":
+                            new_rs = ReadingState(
+                                status="behind",
+                                last_chapter_read=min(rs.last_chapter_read, new_last_ch - 1),
+                                attention=rs.attention,
+                            )
+                        elif rs.status == "dropped_lurking":
+                            new_rs = ReadingState(
+                                status="dropped_lurking",
+                                last_chapter_read=max(
+                                    1, min(rs.last_chapter_read, new_last_ch)
+                                ),
+                                attention=rs.attention,
+                            )
+                        else:
+                            new_rs = ReadingState(
+                                status="osmosis_only",
+                                last_chapter_read=0,
+                                attention=rs.attention,
+                            )
+                        new_rs.validate_against_chapter(new_last_ch)
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET joined_chapter = ?, reading_state_json = ?
+                            WHERE project_id = ? AND id = ?
+                            """,
+                            (new_joined, new_rs.model_dump_json(), project_id, u.id),
+                        )
+
+            updated_proj_row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            return {
+                "deleted_chapter_num": target_ch_num,
+                "deleted_nodes_count": len(delete_node_ids),
+                "project": self._row_to_project(updated_proj_row).model_dump(),
+            }
+
+    def delete_human_node(
+        self, project_id: str, node_id: str, *, actor_id: str
+    ) -> dict[str, Any]:
+        with self.transaction() as conn:
+            proj_row = conn.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if proj_row is None:
+                raise KeyError(f"Unknown project_id: {project_id!r}")
+
+            actor_row = conn.execute(
+                "SELECT id, account_role FROM users WHERE project_id = ? AND id = ?",
+                (project_id, actor_id),
+            ).fetchone()
+            if actor_row is None:
+                raise KeyError(f"Unknown actor_id: {actor_id!r}")
+
+            node_row = conn.execute(
+                "SELECT * FROM content_nodes WHERE project_id = ? AND id = ?",
+                (project_id, node_id),
+            ).fetchone()
+            if node_row is None:
+                raise KeyError(f"Unknown node_id: {node_id!r}")
+
+            node = self._row_to_content_node(node_row)
+            if (
+                actor_row["account_role"] not in ("human_author", "human_burner")
+                or node.author_id != actor_id
+            ):
+                raise ValueError(
+                    "Only the authoring human_author or human_burner account may delete this node"
+                )
+
+            child_cnt = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM content_nodes
+                WHERE project_id = ? AND (parent_id = ? OR (root_id = ? AND id != ?))
+                """,
+                (project_id, node_id, node_id, node_id),
+            ).fetchone()["cnt"]
+
+            quote_cnt = 0
+            for r in conn.execute(
+                "SELECT id, payload_json FROM content_nodes WHERE project_id = ? AND id != ?",
+                (project_id, node_id),
+            ).fetchall():
+                payload_dict = json.loads(r["payload_json"] or "{}")
+                if payload_dict.get("quoted_node_id") == node_id:
+                    quote_cnt += 1
+                    break
+
+            if child_cnt == 0 and quote_cnt == 0:
+                conn.execute(
+                    "DELETE FROM content_nodes WHERE project_id = ? AND id = ?",
+                    (project_id, node_id),
+                )
+                cartridge = self.registry.get(node.platform_id)
+
+                def _dec_metric(target_id: str, field_name: str) -> None:
+                    trow = conn.execute(
+                        "SELECT metrics_json FROM content_nodes WHERE project_id = ? AND id = ?",
+                        (project_id, target_id),
+                    ).fetchone()
+                    if trow is None:
+                        return
+                    m = ContentNodeMetrics.model_validate_json(trow["metrics_json"])
+                    cur_val = getattr(m, field_name)
+                    if cur_val is None:
+                        return
+                    updated_m = m.model_copy(update={field_name: max(0, cur_val - 1)})
+                    conn.execute(
+                        "UPDATE content_nodes SET metrics_json = ? WHERE project_id = ? AND id = ?",
+                        (updated_m.model_dump_json(exclude_none=True), project_id, target_id),
+                    )
+
+                if node.parent_id is not None:
+                    _dec_metric(node.parent_id, "replies_count")
+                    if (
+                        cartridge.replies_count_mode == "subtree"
+                        and node.root_id != node.parent_id
+                    ):
+                        _dec_metric(node.root_id, "replies_count")
+                if node.payload.quoted_node_id is not None:
+                    _dec_metric(node.payload.quoted_node_id, "quotes_count")
+
+                return {"deleted": True, "mode": "hard", "node_id": node_id}
+
+            conn.execute(
+                "UPDATE content_nodes SET status = 'removed' WHERE project_id = ? AND id = ?",
+                (project_id, node_id),
+            )
+            return {"deleted": True, "mode": "soft_removed", "node_id": node_id}

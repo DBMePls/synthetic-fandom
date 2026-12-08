@@ -52,9 +52,9 @@ def test_update_project_dynamics_and_chapter_metrics() -> None:
 def test_participation_budget_sparse_obscure_skips_wave1a() -> None:
     obscure_dyn = default_dynamics_for_scale("obscure")
     budget_obs = compute_participation_budget(
-        obscure_dyn, active_sim_count=5, chapter_num=1, rng=random.Random(3)
+        obscure_dyn, active_sim_count=6, chapter_num=1, rng=random.Random(3)
     )
-    assert 2 <= budget_obs.total_participants <= 5
+    assert 8 <= budget_obs.total_participants <= 14
     assert budget_obs.wave_1_count <= 2
     assert budget_obs.wave_1a_count == 0
     assert budget_obs.wave_1b_count == budget_obs.wave_1_count
@@ -62,10 +62,10 @@ def test_participation_budget_sparse_obscure_skips_wave1a() -> None:
 
     niche_dyn = default_dynamics_for_scale("niche")
     budget_niche = compute_participation_budget(
-        niche_dyn, active_sim_count=16, chapter_num=1, rng=random.Random(3)
+        niche_dyn, active_sim_count=22, chapter_num=1, rng=random.Random(3)
     )
-    assert 16 <= budget_niche.total_participants <= 26
-    assert (budget_niche.wave_2a_count + budget_niche.wave_2b_count) > budget_niche.wave_1_count
+    assert 26 <= budget_niche.total_participants <= 38
+    assert (budget_niche.wave_2a_count + budget_niche.wave_2b_count) >= budget_niche.wave_1_count * 2
 
     breakout_dyn = default_dynamics_for_scale("breakout")
     budget_brk = compute_participation_budget(
@@ -74,6 +74,38 @@ def test_participation_budget_sparse_obscure_skips_wave1a() -> None:
     assert budget_brk.total_participants > budget_obs.total_participants * 3
     assert budget_brk.wave_1a_count >= 1
     assert budget_brk.newcomer_share >= 0.30
+
+
+def test_visibility_scaled_osmosis_only_ratios() -> None:
+    rng = random.Random(19)
+    n_draws = 500
+    low_vis_osm = sum(
+        1
+        for _ in range(n_draws)
+        if initialize_newcomer_reading_state(
+            current_chapter_num=3, checkpoint_k=1, visibility=0.10, rng=rng
+        ).status
+        == "osmosis_only"
+    )
+    mid_vis_osm = sum(
+        1
+        for _ in range(n_draws)
+        if initialize_newcomer_reading_state(
+            current_chapter_num=3, checkpoint_k=1, visibility=0.50, rng=rng
+        ).status
+        == "osmosis_only"
+    )
+    high_vis_osm = sum(
+        1
+        for _ in range(n_draws)
+        if initialize_newcomer_reading_state(
+            current_chapter_num=3, checkpoint_k=1, visibility=0.80, rng=rng
+        ).status
+        == "osmosis_only"
+    )
+    assert low_vis_osm / n_draws <= 0.05
+    assert 0.05 <= mid_vis_osm / n_draws <= 0.16
+    assert 0.15 <= high_vis_osm / n_draws <= 0.30
 
 
 def test_manage_active_cast_sim_only_rotation_and_reawakening() -> None:
@@ -205,3 +237,61 @@ def test_two_pass_metrics_and_reputation_exclusions(tmp_db: Database) -> None:
         decay_factor=0.90,
     )
     assert rep_only_excluded[u1.id] == 9.0
+
+
+def test_high_friction_dislike_enabled_nodes_produce_negative_net_scores(
+    tmp_db: Database,
+) -> None:
+    p = tmp_db.create_project("Controversial Story", "original", "mid")
+    u_hot = tmp_db.insert_user(
+        make_sim_user(p.id, "hot_take", temperament=UserTemperament(friction=0.95))
+    )
+    u_chill = tmp_db.insert_user(
+        make_sim_user(p.id, "chill_fan", temperament=UserTemperament(friction=0.12))
+    )
+    tick = tmp_db.create_tick(p.id, "chapter_drop", start_sim_day=0, sim_day=1, chapter_num=1)
+    vd = get_cartridge("veddit")
+    vd_space = next(s for s in tmp_db.list_spaces(p.id) if s.platform_id == "veddit")
+
+    root = make_content_node(
+        p,
+        tick,
+        u_hot.id,
+        node_id="vd_root",
+        platform_id="veddit",
+        space_id=vd_space.space_id,
+        node_type="thread",
+        title="Polarizing Take",
+    )
+    hot_reply = make_content_node(
+        p,
+        tick,
+        u_hot.id,
+        node_id="vd_hot_rep",
+        platform_id="veddit",
+        space_id=vd_space.space_id,
+        node_type="reply",
+        parent_id="vd_root",
+        root_id="vd_root",
+    )
+    chill_reply = make_content_node(
+        p,
+        tick,
+        u_chill.id,
+        node_id="vd_chill_rep",
+        platform_id="veddit",
+        space_id=vd_space.space_id,
+        node_type="reply",
+        parent_id="vd_root",
+        root_id="vd_root",
+    )
+    m2 = compute_pass2_metrics(
+        [root, hot_reply, chill_reply],
+        dynamics=p.dynamics.model_copy(update={"volatility": 0.65}),
+        author_reputations={u_hot.id: 0.5, u_chill.id: 1.0},
+        author_frictions={u_hot.id: 0.95, u_chill.id: 0.12},
+        cartridges={"veddit": vd},
+        rng=random.Random(7),
+    )
+    hot_net = m2["vd_hot_rep"].likes - (m2["vd_hot_rep"].dislikes or 0)
+    assert hot_net < 0

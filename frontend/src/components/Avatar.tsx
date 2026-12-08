@@ -9,19 +9,46 @@ interface ColorPalette {
   ink: string;
 }
 
-const AVATAR_PALETTES: readonly ColorPalette[] = [
-  { bg1: "#0EA5E9", bg2: "#1D4ED8", accent: "#E0F2FE", accentSoft: "#38BDF8", ink: "#0C4A6E" },
-  { bg1: "#8B5CF6", bg2: "#4F46E5", accent: "#EDE9FE", accentSoft: "#A78BFA", ink: "#312E81" },
-  { bg1: "#10B981", bg2: "#0F766E", accent: "#D1FAE5", accentSoft: "#34D399", ink: "#064E3B" },
-  { bg1: "#F43F5E", bg2: "#BE185D", accent: "#FFE4E6", accentSoft: "#FB7185", ink: "#881337" },
-  { bg1: "#F59E0B", bg2: "#EA580C", accent: "#FEF3C7", accentSoft: "#FBBF24", ink: "#78350F" },
-  { bg1: "#D946EF", bg2: "#7E22CE", accent: "#FAE8FF", accentSoft: "#E879F9", ink: "#581C87" },
-  { bg1: "#06B6D4", bg2: "#0369A1", accent: "#CFFAFE", accentSoft: "#22D3EE", ink: "#164E63" },
-  { bg1: "#84CC16", bg2: "#15803D", accent: "#ECFCCB", accentSoft: "#A3E635", ink: "#14532D" },
-  { bg1: "#FB7185", bg2: "#E11D48", accent: "#FFF1F2", accentSoft: "#FDA4AF", ink: "#4C0519" },
-  { bg1: "#6366F1", bg2: "#3730A3", accent: "#E0E7FF", accentSoft: "#818CF8", ink: "#1E1B4B" },
-  { bg1: "#14B8A6", bg2: "#0E7490", accent: "#CCFBF1", accentSoft: "#2DD4BF", ink: "#134E4A" },
-  { bg1: "#EC4899", bg2: "#9333EA", accent: "#FCE7F3", accentSoft: "#F472B6", ink: "#500724" },
+const NATURAL_PALETTES: readonly ColorPalette[] = [
+  // Monochrome B&W
+  { bg1: "#27272A", bg2: "#09090B", accent: "#F4F4F5", accentSoft: "#A1A1AA", ink: "#18181B" },
+  // Charcoal Slate
+  { bg1: "#334155", bg2: "#0F172A", accent: "#E2E8F0", accentSoft: "#94A3B8", ink: "#0F172A" },
+  // Warm Sunset Amber / Crimson
+  { bg1: "#EA580C", bg2: "#881337", accent: "#FEF3C7", accentSoft: "#FDBA74", ink: "#431407" },
+  // Deep Forest Pine
+  { bg1: "#166534", bg2: "#052E16", accent: "#DCFCE7", accentSoft: "#4ADE80", ink: "#052E16" },
+  // Muted Olive / Sage
+  { bg1: "#4D7C0F", bg2: "#1A2E05", accent: "#ECFCCB", accentSoft: "#A3E635", ink: "#1A2E05" },
+  // Terracotta / Clay
+  { bg1: "#C2410C", bg2: "#7C2D12", accent: "#FFEDD5", accentSoft: "#FB923C", ink: "#431407" },
+  // Dusty Rose / Mauve
+  { bg1: "#9D174D", bg2: "#4C0519", accent: "#FCE7F3", accentSoft: "#F472B6", ink: "#4C0519" },
+  // Midnight Indigo
+  { bg1: "#312E81", bg2: "#0F172A", accent: "#E0E7FF", accentSoft: "#818CF8", ink: "#1E1B4B" },
+  // Warm Cream / Paper Pastel
+  { bg1: "#F5F0E6", bg2: "#DDD3C0", accent: "#44403C", accentSoft: "#A8A29E", ink: "#292524" },
+  // Dusk Violet
+  { bg1: "#6B21A8", bg2: "#1E1B4B", accent: "#F3E8FF", accentSoft: "#C084FC", ink: "#3B0764" },
+  // Ocean Teal
+  { bg1: "#0F766E", bg2: "#0F172A", accent: "#CCFBF1", accentSoft: "#2DD4BF", ink: "#134E4A" },
+  // Synth Neon
+  { bg1: "#1E1B4B", bg2: "#09090B", accent: "#F43F5E", accentSoft: "#22D3EE", ink: "#09090B" },
+  // Espresso Coffee
+  { bg1: "#57331D", bg2: "#1C1008", accent: "#FEF3C7", accentSoft: "#D97706", ink: "#1C1008" },
+  // Sky Horizon
+  { bg1: "#0369A1", bg2: "#0C4A6E", accent: "#E0F2FE", accentSoft: "#38BDF8", ink: "#082F49" },
+];
+
+const DEFAULT_LETTER_BG: readonly string[] = [
+  "#334155", // slate
+  "#1E40AF", // classic blue
+  "#0F766E", // teal
+  "#9A3412", // terracotta
+  "#3F6212", // olive
+  "#6B21A8", // plum
+  "#9F1239", // crimson
+  "#374151", // charcoal
 ];
 
 export function hashSeed(raw: string): number {
@@ -31,6 +58,11 @@ export function hashSeed(raw: string): number {
     h = Math.imul(h, 16777619);
   }
   return Math.abs(h);
+}
+
+function getInitial(handle: string, displayName?: string): string {
+  const source = (displayName || handle).replace(/^@+/, "").trim();
+  return source ? source[0].toUpperCase() : "?";
 }
 
 const SIZE_CLASSES: Record<"xs" | "sm" | "md" | "lg" | "xl", string> = {
@@ -51,6 +83,7 @@ interface AvatarProps {
 
 export function Avatar({
   handle,
+  displayName,
   role,
   size = "md",
   className = "",
@@ -59,8 +92,8 @@ export function Avatar({
   const sizeCls = SIZE_CLASSES[size];
   const cleanHandle = handle.replace(/^@+/, "").toLowerCase() || "user";
   const h1 = hashSeed(cleanHandle);
-  const h2 = hashSeed(`${cleanHandle}#2`);
-  const h3 = hashSeed(`${cleanHandle}#3`);
+  const h2 = hashSeed(`${cleanHandle}#arch`);
+  const h3 = hashSeed(`${cleanHandle}#var`);
 
   if (role === "system") {
     return (
@@ -104,7 +137,6 @@ export function Avatar({
           </defs>
           <rect width="64" height="64" fill={`url(#auth-${uid})`} />
           <circle cx="32" cy="32" r="26" fill="none" stroke="#FEF3C7" strokeOpacity="0.35" strokeWidth="1.5" />
-          {/* Stylized Quill / Star Crest */}
           <path
             d="M44 16 C35 19, 25 29, 21 43 L18 48 L24 45 C36 41, 45 31, 44 16 Z"
             fill="#FFFBEB"
@@ -116,9 +148,34 @@ export function Avatar({
     );
   }
 
-  // human_burner renders identically to normal sim users (zero incognito leak)
-  const pal = AVATAR_PALETTES[h1 % AVATAR_PALETTES.length];
-  const styleIdx = h2 % 4;
+  // human_burner draws from the exact same human archetype pool as sim users (zero incognito leak)
+  const pal = NATURAL_PALETTES[h1 % NATURAL_PALETTES.length];
+  const archetype = h2 % 16; // 0..12 graphic archetypes, 13..15 (~18.75%) plain single-letter default
+
+  if (archetype >= 13) {
+    const bg = DEFAULT_LETTER_BG[h1 % DEFAULT_LETTER_BG.length];
+    return (
+      <div
+        className={`inline-flex shrink-0 select-none overflow-hidden rounded-full ${sizeCls} ${className}`}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 64 64" className="h-full w-full">
+          <rect width="64" height="64" fill={bg} />
+          <text
+            x="32"
+            y="42"
+            textAnchor="middle"
+            fill="#F8FAFC"
+            fontSize="29"
+            fontWeight="700"
+            fontFamily="ui-sans-serif, system-ui, sans-serif"
+          >
+            {getInitial(handle, displayName)}
+          </text>
+        </svg>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -134,91 +191,197 @@ export function Avatar({
         </defs>
         <rect width="64" height="64" fill={`url(#av-${uid})`} />
 
-        {styleIdx === 0 && (
-          /* Style 0: Geometric Portrait Silhouette */
+        {archetype === 0 && (
+          /* 0: Moon & Mountains Landscape */
           <>
-            <circle cx={h3 % 2 === 0 ? 48 : 16} cy="16" r="18" fill={pal.accentSoft} fillOpacity="0.28" />
-            <path d="M12 64 C14 48, 22 44, 32 44 C42 44, 50 48, 52 64 Z" fill={pal.ink} fillOpacity="0.72" />
-            <circle cx="32" cy="28" r="12" fill={pal.accent} />
-            {h3 % 3 === 0 ? (
-              <path d="M19 26 C21 15, 43 15, 45 26 C41 21, 23 21, 19 26 Z" fill={pal.ink} />
-            ) : h3 % 3 === 1 ? (
-              <rect x="20" y="25" width="24" height="5" rx="2.5" fill={pal.ink} fillOpacity="0.85" />
-            ) : (
-              <path d="M21 21 Q32 10 43 21" stroke={pal.ink} strokeWidth="5" fill="none" strokeLinecap="round" />
-            )}
-            <circle cx="27.5" cy="29" r="1.8" fill={pal.ink} />
-            <circle cx="36.5" cy="29" r="1.8" fill={pal.ink} />
+            <circle cx={h3 % 2 === 0 ? 44 : 20} cy="18" r="8" fill={pal.accent} />
+            {h3 % 2 === 0 && <circle cx="47" cy="16" r="7" fill={pal.bg1} />}
+            <circle cx="14" cy="14" r="1.2" fill={pal.accent} fillOpacity="0.8" />
+            <circle cx="30" cy="11" r="1" fill={pal.accent} fillOpacity="0.6" />
+            <polygon points="-4,64 20,30 42,64" fill={pal.ink} fillOpacity="0.85" />
+            <polygon points="24,64 46,26 68,64" fill={pal.ink} />
           </>
         )}
 
-        {styleIdx === 1 && (
-          /* Style 1: Cute Abstract Mascot / Creature Badge */
+        {archetype === 1 && (
+          /* 1: Sunset Horizon over Water */
           <>
-            <circle cx="32" cy="34" r="24" fill={pal.accentSoft} fillOpacity="0.22" />
-            {h3 % 2 === 0 ? (
-              <>
-                <polygon points="16,28 21,12 30,22" fill={pal.accent} />
-                <polygon points="48,28 43,12 34,22" fill={pal.accent} />
-              </>
-            ) : (
-              <>
-                <circle cx="20" cy="20" r="8" fill={pal.accent} />
-                <circle cx="44" cy="20" r="8" fill={pal.accent} />
-              </>
-            )}
-            <circle cx="32" cy="35" r="16" fill={pal.accent} />
-            <circle cx="26" cy="34" r="2.6" fill={pal.ink} />
-            <circle cx="38" cy="34" r="2.6" fill={pal.ink} />
-            <path d="M28 40 Q32 43.5 36 40" stroke={pal.ink} strokeWidth="2.2" fill="none" strokeLinecap="round" />
+            <circle cx="32" cy="34" r="13" fill={pal.accent} />
+            <rect x="0" y="38" width="64" height="26" fill={pal.ink} fillOpacity="0.82" />
+            <rect x="20" y="42" width="24" height="2.2" rx="1" fill={pal.accent} fillOpacity="0.85" />
+            <rect x="24" y="47" width="16" height="2" rx="1" fill={pal.accentSoft} fillOpacity="0.7" />
+            <rect x="27" y="52" width="10" height="1.8" rx="1" fill={pal.accent} fillOpacity="0.55" />
           </>
         )}
 
-        {styleIdx === 2 && (
-          /* Style 2: Bauhaus / Abstract Graphic Art */
+        {archetype === 2 && (
+          /* 2: Night City Skyline */
+          <>
+            <circle cx="48" cy="15" r="5" fill={pal.accent} fillOpacity="0.9" />
+            <rect x="6" y="34" width="12" height="30" fill={pal.ink} />
+            <rect x="17" y="24" width="14" height="40" fill={pal.ink} />
+            <rect x="30" y="30" width="13" height="34" fill={pal.ink} />
+            <rect x="42" y="20" width="15" height="44" fill={pal.ink} />
+            <rect x="20" y="29" width="3" height="3" fill={pal.accent} />
+            <rect x="25" y="36" width="3" height="3" fill={pal.accentSoft} />
+            <rect x="46" y="26" width="3" height="3" fill={pal.accent} />
+            <rect x="51" y="33" width="3" height="3" fill={pal.accent} />
+            <rect x="10" y="41" width="3" height="3" fill={pal.accentSoft} />
+          </>
+        )}
+
+        {archetype === 3 && (
+          /* 3: Hooded / Profile Silhouette Portrait */
+          <>
+            <circle cx="32" cy="28" r="21" fill={pal.accentSoft} fillOpacity="0.22" />
+            <path
+              d="M11 64 C13 47, 20 42, 32 42 C44 42, 51 47, 53 64 Z"
+              fill={pal.ink}
+            />
+            <path
+              d="M20 44 C19 25, 24 14, 32 14 C40 14, 45 25, 44 44 Z"
+              fill={pal.ink}
+            />
+            <path
+              d="M25 27 C27 21, 37 21, 39 27 C39 34, 36 39, 32 39 C28 39, 25 34, 25 27 Z"
+              fill={pal.accent}
+              fillOpacity="0.88"
+            />
+          </>
+        )}
+
+        {archetype === 4 && (
+          /* 4: Minimalist Cat Silhouette */
+          <>
+            <circle cx="32" cy="30" r="20" fill={pal.accent} fillOpacity="0.9" />
+            <polygon points="21,28 24,17 30,24" fill={pal.ink} />
+            <polygon points="43,28 40,17 34,24" fill={pal.ink} />
+            <circle cx="32" cy="30" r="10" fill={pal.ink} />
+            <path d="M21 64 C22 44, 25 37, 32 37 C39 37, 42 44, 43 64 Z" fill={pal.ink} />
+            <path
+              d="M42 54 Q52 50 49 41"
+              stroke={pal.ink}
+              strokeWidth="4"
+              fill="none"
+              strokeLinecap="round"
+            />
+            <circle cx="28.5" cy="29.5" r="1.5" fill={pal.accent} />
+            <circle cx="35.5" cy="29.5" r="1.5" fill={pal.accent} />
+          </>
+        )}
+
+        {archetype === 5 && (
+          /* 5: Soaring Bird Silhouette */
+          <>
+            <circle cx="32" cy="34" r="18" fill={pal.accentSoft} fillOpacity="0.3" />
+            <path
+              d="M10 34 Q22 18 32 31 Q42 18 54 34 Q42 29 32 39 Q22 29 10 34 Z"
+              fill={pal.accent}
+            />
+            <path
+              d="M18 46 Q25 40 32 45 Q39 40 46 46"
+              stroke={pal.ink}
+              strokeWidth="2.2"
+              fill="none"
+              strokeLinecap="round"
+            />
+          </>
+        )}
+
+        {archetype === 6 && (
+          /* 6: Bauhaus Minimalist Geometric */
+          <>
+            <rect x="0" y="0" width="32" height="32" fill={pal.ink} fillOpacity="0.45" />
+            <path d="M32 32 L64 32 A32 32 0 0 1 32 64 Z" fill={pal.accentSoft} fillOpacity="0.85" />
+            <circle cx="22" cy="42" r="11" fill={pal.accent} />
+            <rect x="38" y="12" width="14" height="14" fill={pal.accent} fillOpacity="0.9" />
+          </>
+        )}
+
+        {archetype === 7 && (
+          /* 7: Vaporwave Sunset Grid */
+          <>
+            <circle cx="32" cy="26" r="14" fill={pal.accent} />
+            <rect x="16" y="25" width="32" height="2" fill={pal.bg2} />
+            <rect x="16" y="30" width="32" height="2.4" fill={pal.bg2} />
+            <rect x="0" y="38" width="64" height="26" fill={pal.ink} />
+            <line x1="0" y1="43" x2="64" y2="43" stroke={pal.accentSoft} strokeWidth="1.2" />
+            <line x1="0" y1="50" x2="64" y2="50" stroke={pal.accentSoft} strokeWidth="1.2" />
+            <line x1="0" y1="58" x2="64" y2="58" stroke={pal.accentSoft} strokeWidth="1.2" />
+            <line x1="32" y1="38" x2="32" y2="64" stroke={pal.accentSoft} strokeWidth="1.2" />
+            <line x1="22" y1="38" x2="8" y2="64" stroke={pal.accentSoft} strokeWidth="1.2" />
+            <line x1="42" y1="38" x2="56" y2="64" stroke={pal.accentSoft} strokeWidth="1.2" />
+          </>
+        )}
+
+        {archetype === 8 && (
+          /* 8: Halftone Comic / Pop-Art Burst */
           <>
             <polygon
-              points={h3 % 2 === 0 ? "0,0 64,0 0,64" : "64,0 64,64 0,64"}
-              fill={pal.ink}
-              fillOpacity="0.32"
+              points="32,8 38,22 54,18 44,31 56,42 40,42 36,56 28,43 12,48 21,34 10,22 25,23"
+              fill={pal.accent}
             />
-            <circle cx="24" cy="26" r="14" fill={pal.accent} fillOpacity="0.92" />
-            <circle cx="42" cy="40" r="12" fill={pal.accentSoft} fillOpacity="0.85" />
-            <rect
-              x="16"
-              y="16"
-              width="32"
-              height="32"
-              rx={h3 % 2 === 0 ? "16" : "4"}
-              fill="none"
-              stroke={pal.accent}
-              strokeWidth="2.5"
-              strokeOpacity="0.7"
-            />
+            <circle cx="32" cy="32" r="7" fill={pal.ink} />
+            <circle cx="14" cy="14" r="2.5" fill={pal.accentSoft} />
+            <circle cx="52" cy="52" r="3" fill={pal.accentSoft} />
           </>
         )}
 
-        {styleIdx === 3 && (
-          /* Style 3: Symmetric Constellation / Pixel Emblem */
+        {archetype === 9 && (
+          /* 9: Retro 8-Bit Pixel Avatar */
           <>
-            <circle cx="32" cy="32" r="22" fill="none" stroke={pal.accent} strokeOpacity="0.28" strokeWidth="1.5" />
-            {[0, 1, 2].map((row) =>
+            {[0, 1, 2, 3, 4].map((row) =>
               [0, 1, 2].map((col) => {
                 const bit = (h1 >> (row * 3 + col)) & 1;
                 if (!bit) return null;
-                const xL = 16 + col * 8;
-                const xR = 40 - col * 8;
-                const y = 18 + row * 9;
+                const xL = 12 + col * 8;
+                const xR = 44 - col * 8;
+                const y = 12 + row * 8;
                 return (
                   <g key={`${row}-${col}`}>
-                    <rect x={xL} y={y} width="7" height="7" rx="2" fill={pal.accent} />
+                    <rect x={xL} y={y} width="8" height="8" fill={pal.accent} />
                     {xR !== xL && (
-                      <rect x={xR} y={y} width="7" height="7" rx="2" fill={pal.accent} />
+                      <rect x={xR} y={y} width="8" height="8" fill={pal.accent} />
                     )}
                   </g>
                 );
               })
             )}
+          </>
+        )}
+
+        {archetype === 10 && (
+          /* 10: Vinyl Record */
+          <>
+            <circle cx="32" cy="32" r="24" fill="#09090B" />
+            <circle cx="32" cy="32" r="19" fill="none" stroke="#27272A" strokeWidth="1.4" />
+            <circle cx="32" cy="32" r="14" fill="none" stroke="#27272A" strokeWidth="1.4" />
+            <circle cx="32" cy="32" r="9.5" fill={pal.accent} />
+            <circle cx="32" cy="32" r="2.6" fill="#09090B" />
+          </>
+        )}
+
+        {archetype === 11 && (
+          /* 11: Steaming Coffee Cup */
+          <>
+            <path d="M24 22 Q22 17 25 13" stroke={pal.accent} strokeWidth="2" fill="none" strokeLinecap="round" />
+            <path d="M32 20 Q30 15 33 11" stroke={pal.accent} strokeWidth="2" fill="none" strokeLinecap="round" />
+            <path d="M40 22 Q38 17 41 13" stroke={pal.accent} strokeWidth="2" fill="none" strokeLinecap="round" />
+            <path d="M18 28 H44 V42 C44 48, 39 52, 31 52 C23 52, 18 48, 18 42 Z" fill={pal.accent} />
+            <path d="M44 31 H48 C51 31, 52 34, 52 37 C52 40, 50 42, 47 42 H44" stroke={pal.accent} strokeWidth="3.2" fill="none" />
+            <rect x="14" y="53" width="36" height="3" rx="1.5" fill={pal.ink} fillOpacity="0.6" />
+          </>
+        )}
+
+        {archetype === 12 && (
+          /* 12: Star-Blade / Celestial Emblem */
+          <>
+            <circle cx="32" cy="32" r="20" fill="none" stroke={pal.accentSoft} strokeWidth="1.6" strokeOpacity="0.65" />
+            <polygon
+              points="32,10 36,28 54,32 36,36 32,54 28,36 10,32 28,28"
+              fill={pal.accent}
+            />
+            <circle cx="32" cy="32" r="3.5" fill={pal.ink} />
           </>
         )}
       </svg>
@@ -239,14 +402,17 @@ export function CoverBanner({ seed, role, className = "" }: CoverBannerProps) {
   const pal =
     role === "human_author"
       ? { bg1: "#78350F", bg2: "#1C1917", accent: "#FBBF24", accentSoft: "#F59E0B", ink: "#451A03" }
-      : AVATAR_PALETTES[h1 % AVATAR_PALETTES.length];
+      : NATURAL_PALETTES[h1 % NATURAL_PALETTES.length];
 
   const waveY = 95 + (h2 % 35);
   const cx1 = 110 + (h1 % 160);
   const cx2 = 410 + (h2 % 140);
 
   return (
-    <div className={`relative w-full overflow-hidden ${className}`} aria-hidden="true">
+    <div
+      className={`relative z-0 w-full overflow-hidden ${className}`}
+      aria-hidden="true"
+    >
       <svg
         viewBox="0 0 600 180"
         preserveAspectRatio="xMidYMid slice"
@@ -303,7 +469,7 @@ export function CommunityIcon({
   const h = hashSeed(spaceId.toLowerCase());
   const pal = isDefault
     ? { bg1: "#FF4500", bg2: "#C2410C", accent: "#FFFFFF", accentSoft: "#FED7AA", ink: "#7C2D12" }
-    : AVATAR_PALETTES[h % AVATAR_PALETTES.length];
+    : NATURAL_PALETTES[h % NATURAL_PALETTES.length];
 
   return (
     <div

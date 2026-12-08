@@ -26,6 +26,7 @@ from backend.core.models import (
     Space,
     User,
     UserRelationship,
+    UserTemperament,
     ZeitgeistState,
 )
 from backend.platforms.base import PlatformCartridge, requires_title
@@ -35,12 +36,12 @@ REMOVED_PLACEHOLDER = "[removed]"
 MaskSlipMode = Literal["baseline", "unmasked_shift", "low_effort_driveby"]
 
 FOCUS_MODES: tuple[str, ...] = (
-    "visceral_reaction",
+    "personal_gut_reaction",
+    "partial_stance",
+    "community_and_meme_play",
     "narrow_detail_fixation",
-    "interpersonal_character_focus",
-    "plot_craft_speculation",
-    "transformative_riff",
-    "social_pacing_meta",
+    "theory_and_pattern",
+    "creative_riff",
 )
 
 _STOPWORDS: frozenset[str] = frozenset(
@@ -110,12 +111,24 @@ _LENGTH_BAND_DIRECTIONS: dict[LengthBand, str] = {
 }
 
 _FOCUS_MODE_DIRECTIONS: dict[str, str] = {
-    "visceral_reaction": "Focus posture: immediate visceral reaction without exhaustive analysis.",
-    "narrow_detail_fixation": "Focus posture: fixate narrowly on one small detail, moment, or passing phrase.",
-    "interpersonal_character_focus": "Focus posture: focus on character dynamics or interpersonal tension rather than plot summary.",
-    "plot_craft_speculation": "Focus posture: speculate on narrative structure, stakes, or craft choices.",
-    "transformative_riff": "Focus posture: riff creatively or propose an alternate angle or fanwork concept.",
-    "social_pacing_meta": "Focus posture: react to release pacing, community chatter, or meta-discussion.",
+    "personal_gut_reaction": (
+        "Focus posture: immediate personal gut reaction to what excited, moved, or annoyed you—no essay framing."
+    ),
+    "partial_stance": (
+        "Focus posture: take a clear, unhedged personal stance (warm defense, sharp skepticism, or stubborn disagreement matching your temperament) without forced both-sides balance."
+    ),
+    "community_and_meme_play": (
+        "Focus posture: lean into shared community phrases, running jokes, or local space culture rather than restating plot beats."
+    ),
+    "narrow_detail_fixation": (
+        "Focus posture: fixate narrowly on one specific line, moment, or small detail rather than summarizing the whole release."
+    ),
+    "theory_and_pattern": (
+        "Focus posture: connect clues, speculate on consequences, or challenge how others are reading the pattern of events."
+    ),
+    "creative_riff": (
+        "Focus posture: riff creatively with an alternate angle, visual concept, or transformative spin grounded in the story."
+    ),
 }
 
 
@@ -313,16 +326,21 @@ def roll_focus_mode(
     attention: float,
     has_lenses: bool,
     *,
+    temperament: UserTemperament | None = None,
+    has_active_memes: bool = False,
     rng: random.Random | None = None,
 ) -> str:
     gen = rng if rng is not None else random
+    friction = temperament.friction if temperament is not None else 0.5
+    stubbornness = temperament.stubbornness if temperament is not None else 0.5
+    irony = temperament.irony_shield if temperament is not None else 0.5
     weights = [
-        0.28 + 0.20 * (1.0 - effective_effort),  # visceral_reaction
-        0.20 + 0.15 * (1.0 - attention),  # narrow_detail_fixation
-        0.18 + (0.12 if has_lenses else 0.0),  # interpersonal_character_focus
-        0.12 + 0.25 * effective_effort * attention,  # plot_craft_speculation
-        0.10 + (0.08 if has_lenses else 0.0),  # transformative_riff
-        0.12 + 0.10 * (1.0 - attention),  # social_pacing_meta
+        0.24 + 0.22 * (1.0 - effective_effort) + 0.08 * (1.0 - irony),  # personal_gut_reaction
+        0.16 + 0.16 * stubbornness + 0.14 * friction,  # partial_stance
+        0.10 + (0.18 if has_active_memes else 0.0) + 0.12 * irony,  # community_and_meme_play
+        0.18 + 0.14 * (1.0 - attention) + (0.06 if has_lenses else 0.0),  # narrow_detail_fixation
+        0.12 + 0.28 * effective_effort * attention,  # theory_and_pattern
+        0.10 + (0.10 if has_lenses else 0.0) + 0.06 * effective_effort,  # creative_riff
     ]
     return gen.choices(list(FOCUS_MODES), weights=weights, k=1)[0]
 
@@ -332,6 +350,7 @@ def compute_momentary_register(
     cartridge: PlatformCartridge,
     *,
     lens_match_boost: bool = False,
+    has_active_memes: bool = False,
     rng: random.Random | None = None,
 ) -> MomentaryRegister:
     """Compute Layer 3 momentary register: code-switching, mask-slip, length band, focus, temp."""
@@ -359,7 +378,12 @@ def compute_momentary_register(
     length_band = roll_length_band(eff_effort, cartridge, mask_slip, rng=gen)
     attention = user.reading_state.attention if user.reading_state is not None else 0.5
     focus_mode = roll_focus_mode(
-        eff_effort, attention, bool(user.current_lenses), rng=gen
+        eff_effort,
+        attention,
+        bool(user.current_lenses),
+        temperament=user.temperament,
+        has_active_memes=has_active_memes,
+        rng=gen,
     )
     temperature = compute_agent_temperature(user.temperament, rng=gen)
 
@@ -626,15 +650,50 @@ def build_thread_context(
     *,
     quoted_nodes_by_id: Mapping[str, ContentNode] | None = None,
     author_roles_by_id: Mapping[str, AccountRole] | None = None,
+    extra_nodes_by_id: Mapping[str, ContentNode] | None = None,
     compact: bool = False,
 ) -> str:
     """Include mandatory root + full ancestor chain + up to attention_window_size siblings."""
-    ancestors = db.get_ancestor_chain(project_id, target_node.id)
+    extra = extra_nodes_by_id or {}
+    if target_node.id in extra:
+        # Walk in-memory nodes upward until hitting a persisted node, then join DB ancestors
+        mem_chain: list[ContentNode] = []
+        seen_ids: set[str] = set()
+        curr: ContentNode | None = target_node
+        persisted_bridge_id: str | None = None
+        while curr is not None and curr.id not in seen_ids:
+            seen_ids.add(curr.id)
+            mem_chain.append(curr)
+            if curr.parent_id is None:
+                break
+            if curr.parent_id in extra:
+                curr = extra[curr.parent_id]
+            else:
+                persisted_bridge_id = curr.parent_id
+                break
+        mem_chain.reverse()
+        db_prefix = (
+            db.get_ancestor_chain(project_id, persisted_bridge_id)
+            if persisted_bridge_id is not None
+            else []
+        )
+        prefix_ids = {n.id for n in db_prefix}
+        ancestors = [*db_prefix, *[n for n in mem_chain if n.id not in prefix_ids]]
+    else:
+        ancestors = db.get_ancestor_chain(project_id, target_node.id)
     if not ancestors:
         ancestors = [target_node]
     ancestor_ids = {n.id for n in ancestors}
 
-    all_in_root = db.list_content_nodes(project_id, root_id=target_node.root_id)
+    all_in_root = list(db.list_content_nodes(project_id, root_id=target_node.root_id))
+    existing_in_root_ids = {n.id for n in all_in_root}
+    for extra_node in extra.values():
+        if (
+            extra_node.root_id == target_node.root_id
+            and extra_node.id not in existing_in_root_ids
+        ):
+            all_in_root.append(extra_node)
+            existing_in_root_ids.add(extra_node.id)
     siblings = [n for n in all_in_root if n.id not in ancestor_ids]
     max_siblings = (
         min(3, cartridge.attention_window_size)
@@ -925,13 +984,16 @@ def build_agent_prompt(
     author_roles_by_id: Mapping[str, AccountRole] | None = None,
     eras: Sequence[FandomEra] = (),
     outsider_bleed_exposed: bool = False,
+    extra_nodes_by_id: Mapping[str, ContentNode] | None = None,
 ) -> BrokeredPrompt:
     """Assemble the complete system instruction and situational prompt for one agent turn."""
     need_title = requires_title(cartridge, node_type)
 
     sys_lines = [
         "Any attached story text is serialized fiction consumed by willing readers.",
-        "You are NOT a helpful AI assistant, literary editor, or supportive critique partner.",
+        "You are NOT a helpful AI assistant, detached literary critic, book reviewer, or English-class essayist.",
+        "Speak strictly as an invested community member whose warmth, excitement, skepticism, stubbornness, irony, or sharp friction flows directly from your temperament, identity, and local space culture.",
+        "Never write detached third-person book-report commentary (such as lecturing about thematic execution, narrative pacing choices, or forced polite both-sides neutrality).",
         "Write like an ordinary online reader—direct, conversational, colloquial, occasionally blunt or messy—across ALL length bands including standard and deep.",
         "Strictly avoid pompous literary-criticism phrasing, thesaurus stacking, polished em-dash essay cadence, or formal academic transitions.",
         "Do not address every point in a post you reply to; casual indifference, selective fixation, and unpersuaded stubbornness are normal.",
@@ -1098,6 +1160,7 @@ def build_agent_prompt(
             target_node,
             cartridge,
             author_roles_by_id=author_roles_by_id,
+            extra_nodes_by_id=extra_nodes_by_id,
             compact=is_reply_turn,
         )
         prompt_parts.append(thread_ctx)
@@ -1127,8 +1190,14 @@ def build_agent_prompt(
         )
 
     title_hint = "Include a concise title." if need_title else "Do not include a title."
+    fanwork_hint = (
+        " Because this is a fanwork post, you MUST populate `media_desc` with a concise, "
+        "concrete 1-2 sentence description of the derivative visual or creative artifact grounded in the story."
+        if node_type == "fanwork"
+        else ""
+    )
     prompt_parts.append(
-        f"Task: compose a single {node_type} in {space.display_name}. {title_hint} "
+        f"Task: compose a single {node_type} in {space.display_name}. {title_hint}{fanwork_hint} "
         "Emit 1-3 concise lowercase topic tags."
     )
 

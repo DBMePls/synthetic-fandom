@@ -178,6 +178,7 @@ async def spawn_user_cohort(
         reading_state = initialize_newcomer_reading_state(
             current_chapter_num=current_chapter_num,
             checkpoint_k=checkpoint_k,
+            visibility=project.dynamics.visibility,
             rng=gen,
         )
         user = User(

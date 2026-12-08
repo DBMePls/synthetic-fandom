@@ -199,19 +199,26 @@ def compute_participation_budget(
     vis = dynamics.visibility
     vol = dynamics.volatility
 
-    # Keep obscure genuinely sparse (2-5), while niche (~18-26) and mid (~26-36) feel lively
+    # Keep obscure tight-knit (~8-14) with recurring regulars, niche lively (~28-36)
     if vis < 0.15:
-        base_total = 1.5 + (vis**1.1) * 18.0 + vol * 2.5
+        base_total = 7.5 + (vis**0.9) * 35.0 + vol * 4.0
     else:
-        base_total = 14.0 + ((vis - 0.15) ** 0.85) * 32.0 + vol * 5.0
+        base_total = 26.0 + ((vis - 0.15) ** 0.85) * 38.0 + vol * 6.0
     if "discovery_spike" in catalysts or "viral_controversy" in catalysts:
         base_total *= 1.25
     total = max(2, int(round(base_total * gen.uniform(0.92, 1.08))))
+    if vis < 0.15 and not catalysts:
+        total = max(8, min(14, total))
     if active_sim_count > 0:
-        # Allow modest headroom above current cast for newly spawned users in this tick
-        total = min(total, max(3, active_sim_count + 12))
+        # Allow headroom so tight-knit casts can sustain multi-turn replies across waves
+        total = min(total, max(12, active_sim_count + 12))
 
-    wave_1_count = max(1, round(total * 0.25))
+    # Rebalance to ~20% Wave 1 roots, ~65% Wave 2a+2b replies/quotes, ~15% Wave 3
+    if vis < 0.15:
+        wave_1_count = min(2, max(1, round(total * 0.20)))
+    else:
+        wave_1_count = max(1, round(total * 0.20))
+
     if wave_1_count <= 2:
         # ARCHITECTURE.md: skip wave_1a cleanly as a no-op when Wave 1 count <= 2
         wave_1a_count = 0
@@ -228,8 +235,8 @@ def compute_participation_budget(
     elif remainder == 2:
         wave_2a_count, wave_2b_count, wave_3_count = 1, 0, 1
     else:
-        wave_2a_count = max(1, round(total * 0.36))
-        wave_2b_count = max(1, round(total * 0.24))
+        wave_2a_count = max(1, round(total * 0.35))
+        wave_2b_count = max(1, round(total * 0.30))
         if wave_2a_count + wave_2b_count > remainder - 1:
             overflow = (wave_2a_count + wave_2b_count) - (remainder - 1)
             trim_2b = min(wave_2b_count, overflow)
@@ -242,11 +249,11 @@ def compute_participation_budget(
     newcomer_share = round(_clamp(0.10 + 0.35 * vis, 0.10, 0.40), 3)
 
     target_soft_cap = int(30 + 40 * vis)
-    if chapter_num == 1:
+    if chapter_num == 1 or active_sim_count == 0:
         if vis < 0.15:
-            spawn_count = max(4, min(7, int(round(3 + vis * 25))))
+            spawn_count = max(5, min(8, int(round(4 + vis * 35))))
         else:
-            spawn_count = max(12, min(26, int(round(10 + vis * 22))))
+            spawn_count = max(14, min(28, int(round(12 + vis * 22))))
     else:
         headroom = max(0, target_soft_cap - active_sim_count)
         organic_influx = int(round(1 + vis * 7 + (3 if "discovery_spike" in catalysts else 0)))
@@ -470,30 +477,40 @@ def initialize_newcomer_reading_state(
     *,
     current_chapter_num: int,
     checkpoint_k: int | None,
+    visibility: float = 0.25,
     rng: random.Random | None = None,
 ) -> ReadingState:
-    """Deterministically initialize reading_state for a newly spawned sim user."""
+    """Deterministically initialize reading_state with visibility-scaled osmosis_only ratios."""
     gen = rng if rng is not None else random
     attention = round(gen.uniform(0.15, 0.95), 3)
-    roll = gen.random()
+    vis = _clamp(visibility)
 
-    if current_chapter_num <= 1:
-        if roll < 0.88:
-            return ReadingState(status="caught_up", last_chapter_read=1, attention=attention)
+    if vis < 0.35:
+        osmosis_prob = _clamp((vis / 0.35) * 0.03, 0.0, 0.03)
+    elif vis < 0.65:
+        osmosis_prob = 0.08 + ((vis - 0.35) / 0.30) * 0.04
+    else:
+        osmosis_prob = 0.18 + min(1.0, (vis - 0.65) / 0.35) * 0.07
+
+    roll = gen.random()
+    if roll < osmosis_prob:
         return ReadingState(status="osmosis_only", last_chapter_read=0, attention=attention)
 
-    if roll < 0.60:
+    if current_chapter_num <= 1:
+        return ReadingState(status="caught_up", last_chapter_read=1, attention=attention)
+
+    # Remaining non-osmosis readers split ~70% caught_up / ~30% behind
+    reader_roll = (roll - osmosis_prob) / max(1e-6, 1.0 - osmosis_prob)
+    if reader_roll < 0.70:
         return ReadingState(
             status="caught_up", last_chapter_read=current_chapter_num, attention=attention
         )
-    if roll < 0.85:
-        target_k = (
-            checkpoint_k
-            if checkpoint_k is not None and 1 <= checkpoint_k < current_chapter_num
-            else gen.randint(1, current_chapter_num - 1)
-        )
-        return ReadingState(status="behind", last_chapter_read=target_k, attention=attention)
-    return ReadingState(status="osmosis_only", last_chapter_read=0, attention=attention)
+    target_k = (
+        checkpoint_k
+        if checkpoint_k is not None and 1 <= checkpoint_k < current_chapter_num
+        else gen.randint(1, current_chapter_num - 1)
+    )
+    return ReadingState(status="behind", last_chapter_read=target_k, attention=attention)
 
 
 # ---------------------------------------------------------------------------
@@ -700,18 +717,28 @@ def compute_pass2_metrics(
                 dislikes = min(max(0, int(likes * 0.15)), max(node.metrics.dislikes or 0, raw_dislikes))
         else:
             # High friction + heavy quote/reply pile-on depresses like ratio (authentic ratios)
-            ratio_drag = 1.0 - 0.45 * friction * min(1.0, (replies_count + raw_quotes) / 5.0)
-            like_rate = _clamp(0.08 * ratio_drag * gen.uniform(0.75, 1.35), 0.01, 0.25)
+            author_friction = author_frictions.get(node.author_id, 0.5)
+            node_friction = _clamp(0.50 * friction + 0.50 * author_friction)
+            ratio_drag = 1.0 - 0.50 * node_friction * min(
+                1.0, (replies_count + raw_quotes) / 4.0
+            )
+            if caps.get("supports_dislikes") and node_friction >= 0.62:
+                excess_f = (node_friction - 0.62) / 0.38
+                ratio_drag *= max(0.28, 1.0 - 0.58 * excess_f)
+            like_rate = _clamp(0.08 * ratio_drag * gen.uniform(0.70, 1.35), 0.008, 0.25)
             likes = max(node.metrics.likes, int(round(views * like_rate)))
 
             dislikes = None
             if caps.get("supports_dislikes"):
-                dislike_rate = _clamp(
-                    (0.01 + 0.14 * friction * (0.4 + 0.6 * dynamics.volatility))
-                    * gen.uniform(0.70, 1.35),
-                    0.0,
-                    0.30,
+                base_dislike = 0.01 + 0.14 * node_friction * (
+                    0.45 + 0.55 * dynamics.volatility
                 )
+                if node_friction >= 0.62:
+                    excess_f = (node_friction - 0.62) / 0.38
+                    base_dislike += (0.045 + 0.095 * excess_f) * (
+                        1.0 + 0.25 * min(3, replies_count)
+                    )
+                dislike_rate = _clamp(base_dislike * gen.uniform(0.75, 1.35), 0.0, 0.38)
                 dislikes = max(
                     node.metrics.dislikes or 0, int(round(views * dislike_rate))
                 )

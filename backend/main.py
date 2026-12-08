@@ -12,6 +12,7 @@ from backend.agents.broker import mask_node_body
 from backend.agents.llm_router import LLMRouter, LLMRouterConfig
 from backend.core.db import Database
 from backend.core.engine import SimulationEngine, TickExecutionError
+from backend.core.importer import split_manuscript_into_chapters
 from backend.core.models import (
     AccountRole,
     ContentNode,
@@ -68,6 +69,61 @@ EngageAction = Literal[
 class EngageNodeRequest(BaseModel):
     actor_id: str = Field(min_length=1)
     action: EngageAction
+
+
+class UpdateProjectRequest(BaseModel):
+    title: str | None = None
+    fandom_context: str | None = None
+    scale_preset: ScalePreset | None = None
+
+
+class UpdateChapterRequest(BaseModel):
+    title: str | None = None
+    raw_text: str | None = None
+    author_note: str | None = None
+
+
+class SilentChapterRequest(BaseModel):
+    title: str = Field(min_length=1)
+    raw_text: str = Field(min_length=1)
+    author_note: str = ""
+    days_since_last_chapter_override: int | None = Field(default=None, ge=0)
+
+
+class PreviewSplitRequest(BaseModel):
+    raw_text: str = Field(min_length=1)
+    delimiter_regex: str | None = None
+
+
+class DraftItemInput(BaseModel):
+    title: str = Field(min_length=1)
+    raw_text: str = Field(min_length=1)
+    author_note: str = ""
+
+
+class CreateDraftsBulkRequest(BaseModel):
+    drafts: list[DraftItemInput] = Field(min_length=1)
+
+
+class UpdateDraftRequest(BaseModel):
+    title: str | None = None
+    raw_text: str | None = None
+    author_note: str | None = None
+
+
+class ReorderDraftsRequest(BaseModel):
+    draft_ids: list[str]
+
+
+class PublishDraftRequest(BaseModel):
+    simulate: bool = True
+    days_since_last_chapter_override: int | None = Field(default=None, ge=0)
+    advance_clock: bool = True
+
+
+class PostCanonRequest(BaseModel):
+    draft_ids: list[str] | None = None
+    days_between_chapters: int = Field(default=3, ge=0, le=365)
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -237,12 +293,38 @@ def create_app(
             "project": project.model_dump(),
             "spaces": [s.model_dump() for s in database.list_spaces(project_id)],
             "chapters": [c.model_dump() for c in database.list_chapters(project_id)],
+            "drafts": [d.model_dump() for d in database.list_chapter_drafts(project_id)],
             "zeitgeist": zg.model_dump() if zg is not None else None,
             "eras": [e.model_dump() for e in database.list_eras(project_id)],
             "ticks": [t.model_dump() for t in database.list_ticks(project_id)],
             "human_accounts": human_accounts,
             "pending_aftermath_count": pending_aftermath_count,
         }
+
+    @fastapi_app.patch("/api/projects/{project_id}")
+    def update_project(project_id: str, req: UpdateProjectRequest) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            updated = database.update_project(
+                project_id,
+                title=req.title,
+                fandom_context=req.fandom_context,
+                scale_preset=req.scale_preset,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return updated.model_dump()
+
+    @fastapi_app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            database.delete_project(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"deleted": True, "project_id": project_id}
 
     @fastapi_app.get("/api/projects/{project_id}/chapters")
     def list_chapters(project_id: str) -> list[dict[str, Any]]:
@@ -286,6 +368,206 @@ def create_app(
             "project": project.model_dump() if project else None,
             "chapter": chapter.model_dump() if chapter else None,
             "tick": tick.model_dump(),
+        }
+
+    @fastapi_app.post("/api/projects/{project_id}/chapters/silent", status_code=201)
+    def publish_chapter_silent(
+        project_id: str, req: SilentChapterRequest
+    ) -> dict[str, Any]:
+        database = _get_db()
+        engine = _get_engine()
+        try:
+            chapter = engine.publish_chapter_silent(
+                project_id,
+                title=req.title,
+                raw_text=req.raw_text,
+                author_note=req.author_note,
+                days_since_last_chapter_override=req.days_since_last_chapter_override,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        project = database.get_project(project_id)
+        return {
+            "project": project.model_dump() if project else None,
+            "chapter": chapter.model_dump(),
+        }
+
+    @fastapi_app.patch("/api/projects/{project_id}/chapters/{chapter_num}")
+    def update_chapter(
+        project_id: str, chapter_num: int, req: UpdateChapterRequest
+    ) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            updated = database.update_chapter(
+                project_id,
+                chapter_num,
+                title=req.title,
+                raw_text=req.raw_text,
+                author_note=req.author_note,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return updated.model_dump()
+
+    @fastapi_app.delete("/api/projects/{project_id}/chapters/latest")
+    def delete_latest_chapter(project_id: str) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            return database.delete_latest_chapter(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @fastapi_app.post("/api/projects/{project_id}/drafts/preview-split")
+    def preview_split_drafts(
+        project_id: str, req: PreviewSplitRequest
+    ) -> dict[str, Any]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        try:
+            chapters = split_manuscript_into_chapters(
+                req.raw_text, delimiter_regex=req.delimiter_regex
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"chapters": chapters}
+
+    @fastapi_app.get("/api/projects/{project_id}/drafts")
+    def list_drafts(project_id: str) -> list[dict[str, Any]]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        return [d.model_dump() for d in database.list_chapter_drafts(project_id)]
+
+    @fastapi_app.post("/api/projects/{project_id}/drafts", status_code=201)
+    def create_drafts_bulk(
+        project_id: str, req: CreateDraftsBulkRequest
+    ) -> list[dict[str, Any]]:
+        database = _get_db()
+        try:
+            created = database.create_chapter_drafts_bulk(
+                project_id, [d.model_dump() for d in req.drafts]
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return [d.model_dump() for d in created]
+
+    @fastapi_app.put("/api/projects/{project_id}/drafts/reorder")
+    def reorder_drafts(
+        project_id: str, req: ReorderDraftsRequest
+    ) -> list[dict[str, Any]]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        try:
+            reordered = database.reorder_chapter_drafts(project_id, req.draft_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return [d.model_dump() for d in reordered]
+
+    @fastapi_app.patch("/api/projects/{project_id}/drafts/{draft_id}")
+    def update_draft(
+        project_id: str, draft_id: str, req: UpdateDraftRequest
+    ) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            updated = database.update_chapter_draft(
+                project_id,
+                draft_id,
+                title=req.title,
+                raw_text=req.raw_text,
+                author_note=req.author_note,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return updated.model_dump()
+
+    @fastapi_app.delete("/api/projects/{project_id}/drafts/{draft_id}")
+    def delete_draft(project_id: str, draft_id: str) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            database.delete_chapter_draft(project_id, draft_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"deleted": True, "draft_id": draft_id}
+
+    @fastapi_app.post("/api/projects/{project_id}/drafts/{draft_id}/publish")
+    async def publish_draft(
+        project_id: str, draft_id: str, req: PublishDraftRequest
+    ) -> dict[str, Any]:
+        database = _get_db()
+        engine = _get_engine()
+        try:
+            result = await engine.publish_draft(
+                project_id,
+                draft_id,
+                simulate=req.simulate,
+                days_since_last_chapter_override=req.days_since_last_chapter_override,
+                advance_clock=req.advance_clock,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TickExecutionError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": str(exc),
+                    "tick_id": exc.tick_id,
+                    "stage": exc.stage,
+                },
+            ) from exc
+        project = database.get_project(project_id)
+        return {
+            "project": project.model_dump() if project else None,
+            "chapter": result["chapter"].model_dump() if result["chapter"] else None,
+            "tick": result["tick"].model_dump() if result["tick"] else None,
+        }
+
+    @fastapi_app.post("/api/projects/{project_id}/drafts/post-canon")
+    async def publish_post_canon(
+        project_id: str, req: PostCanonRequest
+    ) -> dict[str, Any]:
+        database = _get_db()
+        engine = _get_engine()
+        try:
+            result = await engine.publish_drafts_post_canon(
+                project_id,
+                draft_ids=req.draft_ids,
+                days_between_chapters=req.days_between_chapters,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TickExecutionError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": str(exc),
+                    "tick_id": exc.tick_id,
+                    "stage": exc.stage,
+                },
+            ) from exc
+        project = database.get_project(project_id)
+        return {
+            "project": project.model_dump() if project else None,
+            "silent_chapters": [c.model_dump() for c in result["silent_chapters"]],
+            "final_chapter": (
+                result["final_chapter"].model_dump() if result["final_chapter"] else None
+            ),
+            "tick": result["tick"].model_dump(),
         }
 
     @fastapi_app.get("/api/projects/{project_id}/ticks")
@@ -348,6 +630,22 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return updated.model_dump()
+
+    @fastapi_app.delete("/api/projects/{project_id}/nodes/{node_id}")
+    def delete_node(
+        project_id: str,
+        node_id: str,
+        actor_id: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        database = _get_db()
+        try:
+            return database.delete_human_node(
+                project_id, node_id, actor_id=actor_id
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @fastapi_app.get("/api/projects/{project_id}/users/{user_id}/profile")
     def get_user_profile(

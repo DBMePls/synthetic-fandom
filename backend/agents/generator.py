@@ -88,6 +88,11 @@ def _synthesize_fallback_title(body: str) -> str:
     return clean[:69].rstrip() + "..."
 
 
+def _synthesize_fallback_media_desc(title: str | None, body: str) -> str:
+    anchor = (title or "").strip() or " ".join(body.split())[:110].rstrip()
+    return f"Derivative fanwork piece inspired by the story: {anchor}."
+
+
 async def generate_single_node(
     router: LLMRouter,
     brokered: BrokeredPrompt,
@@ -146,11 +151,14 @@ async def generate_single_node(
     else:
         title = None
 
-    media_desc = (
-        parsed.media_desc.strip()
-        if (brokered.node_type == "fanwork" and parsed.media_desc and parsed.media_desc.strip())
-        else None
-    )
+    if brokered.node_type == "fanwork":
+        media_desc: str | None = (
+            parsed.media_desc.strip()
+            if (parsed.media_desc and parsed.media_desc.strip())
+            else _synthesize_fallback_media_desc(title, body)
+        )
+    else:
+        media_desc = None
 
     tags = [t.strip().lower() for t in parsed.tags if t.strip()][:3]
     if not tags:

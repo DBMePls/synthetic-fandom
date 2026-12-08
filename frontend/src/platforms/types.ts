@@ -11,6 +11,7 @@ import type {
   User,
   ZeitgeistRecord,
 } from "../api/client";
+import type { AppRoute } from "../utils/router";
 
 export interface PlatformViewProps {
   project: Project;
@@ -24,14 +25,16 @@ export interface PlatformViewProps {
   onSelectTick: (tickId: string) => void;
   humanAccounts: User[];
   busy: boolean;
-  focusedNodeId: string | null;
-  onClearFocusedNode: () => void;
+  route: AppRoute;
+  onNavigate: (next: AppRoute, options?: { clearTickFilter?: boolean }) => void;
+  onGoBack: () => void;
   onNavigateToNode: (platformId: string, nodeId: string) => void;
   onEngageNode: (
     nodeId: string,
     actorId: string,
     action: EngageAction
   ) => Promise<ContentNodeMetrics | null>;
+  onDeleteNode: (nodeId: string, actorId: string) => Promise<void>;
   onPostIntervention: (input: HumanInterventionInput) => Promise<void>;
   onCreateBurner: (input: CreateBurnerInput) => Promise<User | null>;
 }

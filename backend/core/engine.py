@@ -259,6 +259,127 @@ class SimulationEngine:
             tick, chapter_input=(title, raw_text, author_note)
         )
 
+    def publish_chapter_silent(
+        self,
+        project_id: str,
+        *,
+        title: str,
+        raw_text: str,
+        author_note: str = "",
+        days_since_last_chapter_override: int | None = None,
+    ) -> Chapter:
+        """Publish a verbatim chapter without running any LLM wave calls."""
+        return self.db.publish_chapter_silent_tx(
+            project_id,
+            title=title,
+            raw_text=raw_text,
+            author_note=author_note,
+            days_since_last_chapter_override=days_since_last_chapter_override,
+        )
+
+    async def publish_draft(
+        self,
+        project_id: str,
+        draft_id: str,
+        *,
+        simulate: bool = True,
+        days_since_last_chapter_override: int | None = None,
+        advance_clock: bool = True,
+    ) -> dict[str, Any]:
+        draft = self.db.get_chapter_draft(project_id, draft_id)
+        if draft is None:
+            raise KeyError(f"Unknown draft ({project_id!r}, {draft_id!r})")
+
+        if not simulate:
+            chapter = self.publish_chapter_silent(
+                project_id,
+                title=draft.title,
+                raw_text=draft.raw_text,
+                author_note=draft.author_note,
+                days_since_last_chapter_override=days_since_last_chapter_override,
+            )
+            self.db.delete_chapter_draft(project_id, draft_id)
+            return {"chapter": chapter, "tick": None}
+
+        tick = await self.run_chapter_drop(
+            project_id,
+            title=draft.title,
+            raw_text=draft.raw_text,
+            author_note=draft.author_note,
+            days_since_last_chapter_override=days_since_last_chapter_override,
+            advance_clock=advance_clock,
+        )
+        chapter = (
+            self.db.get_chapter(project_id, tick.chapter_num)
+            if tick.chapter_num is not None
+            else None
+        )
+        self.db.delete_chapter_draft(project_id, draft_id)
+        return {"chapter": chapter, "tick": tick}
+
+    async def publish_drafts_post_canon(
+        self,
+        project_id: str,
+        draft_ids: list[str] | None = None,
+        *,
+        days_between_chapters: int = 3,
+    ) -> dict[str, Any]:
+        project = self.db.get_project(project_id)
+        if project is None:
+            raise KeyError(f"Unknown project_id: {project_id!r}")
+
+        if draft_ids:
+            seen: set[str] = set()
+            selected = []
+            for did in draft_ids:
+                if did in seen:
+                    raise ValueError(f"Duplicate draft_id: {did!r}")
+                seen.add(did)
+                d = self.db.get_chapter_draft(project_id, did)
+                if d is None:
+                    raise KeyError(f"Unknown draft ({project_id!r}, {did!r})")
+                selected.append(d)
+        else:
+            selected = self.db.list_chapter_drafts(project_id)
+
+        if not selected:
+            raise ValueError("No drafts available for Post-Canon publish")
+
+        silent_chapters: list[Chapter] = []
+        for draft in selected[:-1]:
+            ch = self.publish_chapter_silent(
+                project_id,
+                title=draft.title,
+                raw_text=draft.raw_text,
+                author_note=draft.author_note,
+                days_since_last_chapter_override=days_between_chapters,
+            )
+            self.db.delete_chapter_draft(project_id, draft.id)
+            silent_chapters.append(ch)
+
+        final_draft = selected[-1]
+        refreshed_proj = self.db.get_project(project_id)
+        has_prior = bool(refreshed_proj and refreshed_proj.last_chapter_num > 0)
+        tick = await self.run_chapter_drop(
+            project_id,
+            title=final_draft.title,
+            raw_text=final_draft.raw_text,
+            author_note=final_draft.author_note,
+            days_since_last_chapter_override=days_between_chapters if has_prior else None,
+            advance_clock=True,
+        )
+        final_chapter = (
+            self.db.get_chapter(project_id, tick.chapter_num)
+            if tick.chapter_num is not None
+            else None
+        )
+        self.db.delete_chapter_draft(project_id, final_draft.id)
+        return {
+            "silent_chapters": silent_chapters,
+            "final_chapter": final_chapter,
+            "tick": tick,
+        }
+
     async def resume_tick(
         self,
         tick_id: str,
@@ -1116,8 +1237,14 @@ class SimulationEngine:
 
                     w2b_prompts: list[BrokeredPrompt] = []
                     used_pairs: set[tuple[str, str]] = set()
-                    returning_slots = max(0, budget.wave_2b_count // 2)
-                    bystander_slots = max(0, budget.wave_2b_count - returning_slots)
+                    r1_budget = (
+                        max(1, round(budget.wave_2b_count * 0.60))
+                        if budget.wave_2b_count >= 2
+                        else budget.wave_2b_count
+                    )
+                    r2_budget = max(0, budget.wave_2b_count - r1_budget)
+                    returning_slots = max(0, r1_budget // 2)
+                    bystander_slots = max(0, r1_budget - returning_slots)
 
                     # 7a. Returning participants replying to direct replies/quotes on their Wave 1 posts
                     for reply_node in w2a_nodes:
@@ -1291,24 +1418,204 @@ class SimulationEngine:
                                 )
                             )
 
-                    w2b_day, w2b_ts = _stage_schedule(
+                    total_w2b_ts_count = max(1, len(w2b_prompts) + r2_budget)
+                    w2b_day, all_w2b_ts = _stage_schedule(
                         "wave_2b",
-                        len(w2b_prompts),
+                        total_w2b_ts_count,
                         start_sim_day=tick.start_sim_day,
                         advance_clock=advance_clock,
                         anchor_minute=anchor_minute,
                     )
-                    w2b_nodes = await generate_wave_nodes(
+                    r1_ts = all_w2b_ts[: len(w2b_prompts)]
+                    w2b_r1_nodes = await generate_wave_nodes(
                         self.router,
                         w2b_prompts,
                         tick_id=tick.id,
                         stage="wave_2b",
                         sim_day=w2b_day,
-                        timestamps=w2b_ts,
+                        timestamps=r1_ts,
                         current_chapter_num=chapter_num,
                         tracker=tracker,
                         allow_detached_overflow=True,
                     )
+
+                    # 7c. Round 2 ping-pong inside wave_2b targeting the hottest active Round 1 chains
+                    w2b_r2_nodes: list[ContentNode] = []
+                    if r2_budget > 0 and w2b_r1_nodes:
+                        r1_by_id = {n.id: n for n in w2b_r1_nodes}
+                        r2_nodes_by_id = {**nodes_by_id, **r1_by_id}
+                        r2_tick_nodes = [*tick_nodes, *w2b_r1_nodes]
+                        root_counts: Counter[str] = Counter(n.root_id for n in r2_tick_nodes)
+                        hot_r1 = sorted(
+                            [
+                                n
+                                for n in w2b_r1_nodes
+                                if n.status == "active"
+                                and n.node_type != "mod_notice"
+                                and r2_nodes_by_id.get(n.root_id, n).status == "active"
+                            ],
+                            key=lambda n: (
+                                root_counts[n.root_id],
+                                root_friction.get(n.root_id, 0.5),
+                            ),
+                            reverse=True,
+                        )
+                        w2b_r2_prompts: list[BrokeredPrompt] = []
+                        has_memes = bool(zeitgeist.active_memes_with_age)
+
+                        # Round 2a: returning Wave 2a / prior authors replying back to Round 1
+                        for r1_node in hot_r1:
+                            if len(w2b_r2_prompts) >= r2_budget:
+                                break
+                            pid = r1_node.parent_id or r1_node.payload.quoted_node_id
+                            if not pid or pid not in r2_nodes_by_id:
+                                continue
+                            ret_author = sim_by_id.get(r2_nodes_by_id[pid].author_id)
+                            if (
+                                ret_author is None
+                                or ret_author.id == r1_node.author_id
+                                or (ret_author.id, r1_node.id) in used_pairs
+                                or r1_node.space_id not in ret_author.active_spaces
+                            ):
+                                continue
+                            sp = spaces_by_id.get(r1_node.space_id)
+                            if sp is None:
+                                continue
+                            cart = cartridges[r1_node.platform_id]
+                            used_pairs.add((ret_author.id, r1_node.id))
+                            tf = root_friction.get(r1_node.root_id, 0.5)
+                            access = resolve_story_access(
+                                ret_author,
+                                current_chapter_num=chapter_num,
+                                wave_stage="wave_2b",
+                                full_story_cache=full_cache,
+                                checkpoint_cache=cp_cache,
+                                checkpoint_k=checkpoint_k,
+                                latest_chapter=latest_chapter,
+                                project=project,
+                                thread_friction=tf,
+                                is_personal_subchain=True,
+                                rng=self.rng,
+                            )
+                            reg = compute_momentary_register(
+                                ret_author, cart, has_active_memes=has_memes, rng=self.rng
+                            )
+                            own_intra = [n for n in r2_tick_nodes if n.author_id == ret_author.id]
+                            w2b_r2_prompts.append(
+                                build_agent_prompt(
+                                    db=self.db,
+                                    project=project,
+                                    user=ret_author,
+                                    cartridge=cart,
+                                    space=sp,
+                                    node_type="reply",
+                                    wave_stage="wave_2b",
+                                    current_chapter_num=chapter_num,
+                                    current_sim_day=tick.sim_day,
+                                    current_tick_id=tick.id,
+                                    zeitgeist=zeitgeist,
+                                    story_access=access,
+                                    register=reg,
+                                    days_since_last_chapter=tick.metadata.days_since_last_chapter,
+                                    cadence_trend=tick.metadata.cadence_trend,
+                                    overused_openers=openers_w2,
+                                    intra_tick_own_nodes=own_intra,
+                                    target_node=r1_node,
+                                    relationships=rels_by_user.get(ret_author.id, ()),
+                                    handle_by_id=handle_by_id,
+                                    eras=eras,
+                                    extra_nodes_by_id=r1_by_id,
+                                )
+                            )
+
+                        # Round 2b: bystanders jumping into hottest Round 1 chains
+                        rem_r2 = r2_budget - len(w2b_r2_prompts)
+                        if rem_r2 > 0 and hot_r1:
+                            r2_bystanders = self._sample_participants(
+                                active_sim_users,
+                                rem_r2,
+                                newcomer_share=budget.newcomer_share,
+                                current_chapter_num=chapter_num,
+                            )
+                            for u in r2_bystanders:
+                                eligible_r2 = [
+                                    cand
+                                    for cand in hot_r1
+                                    if cand.author_id != u.id
+                                    and cand.space_id in u.active_spaces
+                                    and (u.id, cand.id) not in used_pairs
+                                ]
+                                if not eligible_r2:
+                                    continue
+                                target = eligible_r2[0]
+                                sp = spaces_by_id.get(target.space_id)
+                                if sp is None:
+                                    continue
+                                cart = cartridges[target.platform_id]
+                                used_pairs.add((u.id, target.id))
+                                tf = root_friction.get(target.root_id, 0.5)
+                                access = resolve_story_access(
+                                    u,
+                                    current_chapter_num=chapter_num,
+                                    wave_stage="wave_2b",
+                                    full_story_cache=full_cache,
+                                    checkpoint_cache=cp_cache,
+                                    checkpoint_k=checkpoint_k,
+                                    latest_chapter=latest_chapter,
+                                    project=project,
+                                    thread_friction=tf,
+                                    rng=self.rng,
+                                )
+                                reg = compute_momentary_register(
+                                    u, cart, has_active_memes=has_memes, rng=self.rng
+                                )
+                                own_intra = [n for n in r2_tick_nodes if n.author_id == u.id]
+                                w2b_r2_prompts.append(
+                                    build_agent_prompt(
+                                        db=self.db,
+                                        project=project,
+                                        user=u,
+                                        cartridge=cart,
+                                        space=sp,
+                                        node_type="reply",
+                                        wave_stage="wave_2b",
+                                        current_chapter_num=chapter_num,
+                                        current_sim_day=tick.sim_day,
+                                        current_tick_id=tick.id,
+                                        zeitgeist=zeitgeist,
+                                        story_access=access,
+                                        register=reg,
+                                        days_since_last_chapter=tick.metadata.days_since_last_chapter,
+                                        cadence_trend=tick.metadata.cadence_trend,
+                                        overused_openers=openers_w2,
+                                        intra_tick_own_nodes=own_intra,
+                                        target_node=target,
+                                        relationships=rels_by_user.get(u.id, ()),
+                                        handle_by_id=handle_by_id,
+                                        eras=eras,
+                                        extra_nodes_by_id=r1_by_id,
+                                    )
+                                )
+
+                        if w2b_r2_prompts:
+                            r2_ts = all_w2b_ts[
+                                len(w2b_prompts) : len(w2b_prompts) + len(w2b_r2_prompts)
+                            ]
+                            if not r2_ts:
+                                r2_ts = [all_w2b_ts[-1]] * len(w2b_r2_prompts)
+                            w2b_r2_nodes = await generate_wave_nodes(
+                                self.router,
+                                w2b_r2_prompts,
+                                tick_id=tick.id,
+                                stage="wave_2b",
+                                sim_day=w2b_day,
+                                timestamps=r2_ts,
+                                current_chapter_num=chapter_num,
+                                tracker=tracker,
+                                allow_detached_overflow=True,
+                            )
+
+                    w2b_nodes = [*w2b_r1_nodes, *w2b_r2_nodes]
                     self.db.commit_stage_nodes(tick.id, "wave_2b", w2b_nodes)
 
                 # Evict explicit story/checkpoint caches now (mod_action, wave_3, reputation & aftermath
