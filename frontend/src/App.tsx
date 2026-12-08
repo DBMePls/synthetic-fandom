@@ -4,6 +4,7 @@ import {
   consolidateAftermath,
   createBurner,
   createProject,
+  engageNode,
   fetchFeed,
   fetchPlatforms,
   fetchProjectDetail,
@@ -15,8 +16,10 @@ import {
   triggerTimeSkip,
   uploadChapter,
   type ChapterDropInput,
+  type ContentNodeMetrics,
   type CreateBurnerInput,
   type CreateProjectInput,
+  type EngageAction,
   type FeedNode,
   type HumanInterventionInput,
   type PlatformDescriptor,
@@ -25,7 +28,7 @@ import {
   type User,
   type UserRelationship,
 } from "./api/client";
-import { ProjectSidebar } from "./components/ProjectSidebar";
+import { ChapterDrawer } from "./components/ChapterDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import { WorldClockHeader } from "./components/WorldClockHeader";
 import { ZeitgeistInspector } from "./components/ZeitgeistInspector";
@@ -37,13 +40,16 @@ export function App() {
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [activePlatformId, setActivePlatformId] = useState<string>("");
   const [selectedTickId, setSelectedTickId] = useState<string>("");
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
 
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const [feedNodes, setFeedNodes] = useState<FeedNode[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [relationships, setRelationships] = useState<UserRelationship[]>([]);
 
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [chapterDrawerOpen, setChapterDrawerOpen] = useState(false);
+  const [drawerInitialNew, setDrawerInitialNew] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -94,6 +100,9 @@ export function App() {
         }
         if (projs.length > 0) {
           setSelectedProjectId(projs[0].id);
+        } else {
+          setDrawerInitialNew(true);
+          setChapterDrawerOpen(true);
         }
       } catch (err) {
         setErrorBanner(
@@ -256,10 +265,62 @@ export function App() {
     }
   }
 
+  const handleNavigateToNode = useCallback((platformId: string, nodeId: string) => {
+    setSelectedTickId("");
+    setFocusedNodeId(nodeId);
+    setActivePlatformId(platformId);
+  }, []);
+
+  const handleEngageNode = useCallback(
+    async (
+      nodeId: string,
+      actorId: string,
+      action: EngageAction
+    ): Promise<ContentNodeMetrics | null> => {
+      if (!selectedProjectId) return null;
+      let previousMetrics: ContentNodeMetrics | null = null;
+      setFeedNodes((prev) =>
+        prev.map((n) => {
+          if (n.id !== nodeId) return n;
+          previousMetrics = n.metrics;
+          const m = { ...n.metrics };
+          if (action === "like") m.likes += 1;
+          else if (action === "unlike") m.likes = Math.max(0, m.likes - 1);
+          else if (action === "dislike") m.dislikes = (m.dislikes ?? 0) + 1;
+          else if (action === "undislike") m.dislikes = Math.max(0, (m.dislikes ?? 0) - 1);
+          else if (action === "repost") m.reposts = (m.reposts ?? 0) + 1;
+          else if (action === "unrepost") m.reposts = Math.max(0, (m.reposts ?? 0) - 1);
+          return { ...n, metrics: m };
+        })
+      );
+      try {
+        const updated = await engageNode(selectedProjectId, nodeId, {
+          actor_id: actorId,
+          action,
+        });
+        setFeedNodes((prev) =>
+          prev.map((n) => (n.id === nodeId ? { ...n, metrics: updated } : n))
+        );
+        return updated;
+      } catch (err) {
+        if (previousMetrics) {
+          const rollback = previousMetrics;
+          setFeedNodes((prev) =>
+            prev.map((n) => (n.id === nodeId ? { ...n, metrics: rollback } : n))
+          );
+        }
+        setErrorBanner(err instanceof Error ? err.message : "Engagement failed");
+        return null;
+      }
+    },
+    [selectedProjectId]
+  );
+
   const ticks = detail?.ticks ?? [];
   const latestTick = ticks.length > 0 ? ticks[ticks.length - 1] : null;
   const latestFailedTick =
     latestTick && latestTick.status === "failed" ? latestTick : null;
+  const hasFailedTick = Boolean(failedTick || latestFailedTick);
   const activePlatform =
     platforms.find((p) => p.platform_id === activePlatformId) ?? null;
   const platformSpaces = (detail?.spaces ?? []).filter(
@@ -269,18 +330,117 @@ export function App() {
     ? getPlatformView(activePlatform.platform_id)
     : null;
 
+  const canvasBg =
+    activePlatformId === "pwitter"
+      ? "bg-black"
+      : activePlatformId === "veddit"
+        ? "bg-[#0B1416]"
+        : "bg-zinc-950";
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
-      <ProjectSidebar
+    <div className={`flex h-screen w-screen flex-col overflow-hidden ${canvasBg} text-zinc-100`}>
+      <WorldClockHeader
+        projects={projects}
+        project={detail?.project ?? null}
+        platforms={platforms}
+        activePlatformId={activePlatformId}
+        pendingAftermathCount={detail?.pending_aftermath_count ?? 0}
+        hasFailedTick={hasFailedTick}
+        busy={busy}
+        onSelectProject={(id) => {
+          setSelectedProjectId(id);
+          setSelectedTickId("");
+          setFocusedNodeId(null);
+          setFailedTick(null);
+        }}
+        onSelectPlatform={setActivePlatformId}
+        onOpenNewProject={() => {
+          setDrawerInitialNew(true);
+          setChapterDrawerOpen(true);
+        }}
+        onOpenChapters={() => {
+          setDrawerInitialNew(false);
+          setChapterDrawerOpen(true);
+        }}
+        onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+        onTimeSkip={handleTimeSkip}
+        onConsolidate={handleConsolidate}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {errorBanner && (
+        <div className="flex shrink-0 items-center justify-between border-b border-rose-500/40 bg-rose-950/60 px-4 py-1.5 text-xs text-rose-200">
+          <span>{errorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-rose-300 underline hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Full-Bleed Immersive Social Platform Viewport */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {!detail ? (
+          <div className="mx-auto mt-20 max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/70 p-8 text-center">
+            <h2 className="text-base font-semibold text-zinc-100">
+              Create or Select a Story Project
+            </h2>
+            <p className="mt-2 text-xs text-zinc-400">
+              Open the Chapters drawer to create a story and publish Chapter 1 to watch
+              emergent cross-platform reactions unfold.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerInitialNew(true);
+                setChapterDrawerOpen(true);
+              }}
+              className="mt-4 rounded-full bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+            >
+              Create Project &amp; Release Chapter
+            </button>
+          </div>
+        ) : activePlatform && ActivePlatformView ? (
+          <ActivePlatformView
+            project={detail.project}
+            platform={activePlatform}
+            spaces={platformSpaces}
+            nodes={feedNodes}
+            ticks={ticks}
+            zeitgeist={detail.zeitgeist}
+            users={users}
+            selectedTickId={selectedTickId}
+            onSelectTick={setSelectedTickId}
+            humanAccounts={detail.human_accounts ?? []}
+            busy={busy}
+            focusedNodeId={focusedNodeId}
+            onClearFocusedNode={() => setFocusedNodeId(null)}
+            onNavigateToNode={handleNavigateToNode}
+            onEngageNode={handleEngageNode}
+            onPostIntervention={handlePostIntervention}
+            onCreateBurner={handleCreateBurner}
+          />
+        ) : null}
+      </div>
+
+      {/* Left Slide-Over Drawer: Projects & Chapters */}
+      <ChapterDrawer
+        open={chapterDrawerOpen}
+        initialShowNewProject={drawerInitialNew}
         projects={projects}
         selectedProject={detail?.project ?? null}
         chapters={detail?.chapters ?? []}
         failedTick={failedTick}
         latestFailedTick={latestFailedTick}
         busy={busy}
+        onClose={() => setChapterDrawerOpen(false)}
         onSelectProject={(id) => {
           setSelectedProjectId(id);
           setSelectedTickId("");
+          setFocusedNodeId(null);
           setFailedTick(null);
         }}
         onCreateProject={handleCreateProject}
@@ -288,93 +448,21 @@ export function App() {
         onResumeTick={handleResumeTick}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <WorldClockHeader
-          project={detail?.project ?? null}
+      {/* Right Slide-Over Drawer: Zeitgeist, Eras, Ties & Cast Inspector */}
+      {detail && (
+        <ZeitgeistInspector
+          open={inspectorOpen}
+          onClose={() => setInspectorOpen(false)}
+          project={detail.project}
           latestTick={latestTick}
-          pendingAftermathCount={detail?.pending_aftermath_count ?? 0}
-          busy={busy}
-          inspectorOpen={inspectorOpen}
-          onToggleInspector={() => setInspectorOpen((prev) => !prev)}
-          onTimeSkip={handleTimeSkip}
-          onConsolidate={handleConsolidate}
-          onOpenSettings={() => setSettingsOpen(true)}
+          zeitgeist={detail.zeitgeist}
+          spaces={detail.spaces}
+          users={users}
+          eras={detail.eras ?? []}
+          relationships={relationships}
+          humanAccounts={detail.human_accounts ?? []}
         />
-
-        {errorBanner && (
-          <div className="flex items-center justify-between border-b border-rose-500/40 bg-rose-950/50 px-5 py-2 text-xs text-rose-200">
-            <span>{errorBanner}</span>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="text-rose-300 underline hover:text-white"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {/* Dynamic Platform Tabs */}
-        <nav className="flex items-center gap-1 border-b border-slate-800 bg-slate-900/40 px-5 pt-2">
-          {platforms.map((plat) => {
-            const active = plat.platform_id === activePlatformId;
-            return (
-              <button
-                key={plat.platform_id}
-                type="button"
-                onClick={() => setActivePlatformId(plat.platform_id)}
-                className={`rounded-t-lg px-4 py-2 text-xs font-semibold transition ${
-                  active
-                    ? "border-x border-t border-slate-700 bg-slate-950 text-indigo-300"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                {plat.display_name}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <main className="flex-1 overflow-y-auto p-5">
-            {!detail ? (
-              <div className="mx-auto mt-16 max-w-md rounded-xl border border-slate-800 bg-slate-900/50 p-8 text-center">
-                <h2 className="text-base font-semibold text-slate-200">
-                  Create or Select a Story Project
-                </h2>
-                <p className="mt-2 text-xs text-slate-400">
-                  Use the sidebar to create a project and publish Chapter 1 to observe
-                  emergent cross-platform reactions.
-                </p>
-              </div>
-            ) : activePlatform && ActivePlatformView ? (
-              <ActivePlatformView
-                platform={activePlatform}
-                spaces={platformSpaces}
-                nodes={feedNodes}
-                ticks={ticks}
-                selectedTickId={selectedTickId}
-                onSelectTick={setSelectedTickId}
-                humanAccounts={detail.human_accounts ?? []}
-                busy={busy}
-                onPostIntervention={handlePostIntervention}
-                onCreateBurner={handleCreateBurner}
-              />
-            ) : null}
-          </main>
-
-          {inspectorOpen && detail && (
-            <ZeitgeistInspector
-              zeitgeist={detail.zeitgeist}
-              spaces={detail.spaces}
-              users={users}
-              eras={detail.eras ?? []}
-              relationships={relationships}
-              humanAccounts={detail.human_accounts ?? []}
-            />
-          )}
-        </div>
-      </div>
+      )}
 
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>

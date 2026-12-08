@@ -1471,6 +1471,88 @@ class Database:
             if cur.rowcount == 0:
                 raise KeyError(f"Unknown content_node ({project_id!r}, {node_id!r})")
 
+    def apply_node_engagement(
+        self,
+        project_id: str,
+        node_id: str,
+        *,
+        actor_id: str,
+        action: str,
+    ) -> ContentNodeMetrics:
+        valid_actions = {"like", "unlike", "dislike", "undislike", "repost", "unrepost"}
+        if action not in valid_actions:
+            raise ValueError(f"Unsupported engagement action: {action!r}")
+
+        with self.transaction() as conn:
+            proj_row = conn.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if proj_row is None:
+                raise KeyError(f"Unknown project_id: {project_id!r}")
+
+            actor_row = conn.execute(
+                "SELECT id, account_role FROM users WHERE project_id = ? AND id = ?",
+                (project_id, actor_id),
+            ).fetchone()
+            if actor_row is None:
+                raise KeyError(f"Unknown actor_id: {actor_id!r}")
+            if actor_row["account_role"] not in ("human_author", "human_burner"):
+                raise ValueError(
+                    "Only human_author or human_burner accounts may engage with nodes"
+                )
+
+            node_row = conn.execute(
+                "SELECT * FROM content_nodes WHERE project_id = ? AND id = ?",
+                (project_id, node_id),
+            ).fetchone()
+            if node_row is None:
+                raise KeyError(f"Unknown node_id: {node_id!r}")
+
+            node = self._row_to_content_node(node_row)
+            cartridge = self.registry.get(node.platform_id)
+            caps = cartridge.metric_capabilities
+
+            if action in ("dislike", "undislike") and not caps.get(
+                "supports_dislikes", False
+            ):
+                raise ValueError(
+                    f"Platform {node.platform_id!r} does not support dislikes"
+                )
+            if action in ("repost", "unrepost") and not caps.get(
+                "supports_reposts", False
+            ):
+                raise ValueError(
+                    f"Platform {node.platform_id!r} does not support reposts"
+                )
+
+            updates: dict[str, Any] = {}
+            if action == "like":
+                updates["likes"] = node.metrics.likes + 1
+            elif action == "unlike":
+                updates["likes"] = max(0, node.metrics.likes - 1)
+            elif action == "dislike":
+                updates["dislikes"] = (node.metrics.dislikes or 0) + 1
+            elif action == "undislike":
+                updates["dislikes"] = max(0, (node.metrics.dislikes or 0) - 1)
+            elif action == "repost":
+                updates["reposts"] = (node.metrics.reposts or 0) + 1
+            elif action == "unrepost":
+                updates["reposts"] = max(0, (node.metrics.reposts or 0) - 1)
+
+            updated_metrics = node.metrics.model_copy(update=updates)
+            conn.execute(
+                """
+                UPDATE content_nodes SET metrics_json = ?
+                WHERE project_id = ? AND id = ?
+                """,
+                (
+                    updated_metrics.model_dump_json(exclude_none=True),
+                    project_id,
+                    node_id,
+                ),
+            )
+            return updated_metrics
+
     def update_node_status(
         self, project_id: str, node_id: str, status: NodeStatus
     ) -> None:

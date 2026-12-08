@@ -1,16 +1,22 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  Activity,
+  AlertCircle,
   Award,
   BookOpen,
+  Cpu,
   Flame,
   Globe,
   Link2,
   Shield,
   Sparkles,
   Users,
+  X,
 } from "lucide-react";
 import type {
   FandomEra,
+  Project,
+  SimulationTick,
   Space,
   User,
   UserRelationship,
@@ -18,6 +24,10 @@ import type {
 } from "../api/client";
 
 interface ZeitgeistInspectorProps {
+  open: boolean;
+  onClose: () => void;
+  project: Project;
+  latestTick: SimulationTick | null;
   zeitgeist: ZeitgeistRecord | null;
   spaces: Space[];
   users: User[];
@@ -27,6 +37,10 @@ interface ZeitgeistInspectorProps {
 }
 
 export function ZeitgeistInspector({
+  open,
+  onClose,
+  project,
+  latestTick,
   zeitgeist,
   spaces,
   users,
@@ -36,6 +50,15 @@ export function ZeitgeistInspector({
 }: ZeitgeistInspectorProps) {
   const [tab, setTab] = useState<"zeitgeist" | "eras" | "ties" | "cast">("zeitgeist");
   const state = zeitgeist?.state;
+
+  useEffect(() => {
+    if (!open) return;
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [open, onClose]);
 
   const handleById = useMemo(() => {
     const map = new Map<string, string>();
@@ -53,9 +76,76 @@ export function ZeitgeistInspector({
     return map;
   }, [spaces]);
 
+  if (!open) return null;
+
+  const usage = latestTick?.metadata.token_usage ?? {};
+  const promptTokens = usage.prompt_tokens ?? 0;
+  const cachedTokens = usage.cached_tokens ?? 0;
+  const completionTokens = usage.completion_tokens ?? 0;
+  const cachedCalls = usage.cached_calls_used ?? 0;
+  const warnings = latestTick?.metadata.warnings ?? [];
+
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-slate-800 bg-slate-900/60">
-      <div className="grid grid-cols-4 border-b border-slate-800 text-[11px]">
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="fixed inset-0 bg-black/65 backdrop-blur-[2px]"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <aside className="relative z-10 flex h-full w-[380px] max-w-[92vw] flex-col border-l border-zinc-800 bg-zinc-950 text-zinc-100 shadow-2xl">
+        <div className="flex h-12 shrink-0 items-center justify-between border-b border-zinc-800 px-4">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Sparkles className="h-4 w-4 text-indigo-400" />
+            <span>World Inspector</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+            aria-label="Close inspector"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Compact Telemetry & Soft Dynamics Strip */}
+        <div className="border-b border-zinc-800 bg-zinc-900/60 px-4 py-2.5 text-[11px] text-zinc-300">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1" title="Soft Visibility">
+              <Activity className="h-3 w-3 text-emerald-400" />
+              Vis {(project.dynamics.visibility * 100).toFixed(0)}%
+            </span>
+            <span>Stick {(project.dynamics.stickiness * 100).toFixed(0)}%</span>
+            <span>Vol {(project.dynamics.volatility * 100).toFixed(0)}%</span>
+            <span className="inline-flex items-center gap-1">
+              <Users className="h-3 w-3 text-sky-400" />
+              {project.dynamics.active_reader_est.toLocaleString()}
+            </span>
+          </div>
+          {latestTick && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-zinc-400">
+              <span className="inline-flex items-center gap-1">
+                <Cpu className="h-3 w-3 text-zinc-500" />
+                {latestTick.tick_type} ({latestTick.status})
+              </span>
+              <span>
+                · {promptTokens.toLocaleString()} in / {cachedTokens.toLocaleString()} cached /{" "}
+                {completionTokens.toLocaleString()} out ({cachedCalls} cached)
+              </span>
+              {warnings.length > 0 && (
+                <span
+                  className="inline-flex items-center gap-0.5 text-amber-400"
+                  title={warnings.join("\n")}
+                >
+                  <AlertCircle className="h-3 w-3" />
+                  {warnings.length} warn
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-4 border-b border-zinc-800 text-[11px]">
         <button
           type="button"
           onClick={() => setTab("zeitgeist")}
@@ -409,5 +499,6 @@ export function ZeitgeistInspector({
         )}
       </div>
     </aside>
+    </div>
   );
 }

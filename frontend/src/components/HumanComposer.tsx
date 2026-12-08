@@ -15,6 +15,8 @@ interface HumanComposerProps {
   targetSpace: Space | null;
   humanAccounts: User[];
   busy: boolean;
+  selectedAuthorId?: string;
+  onSelectAuthorId?: (id: string) => void;
   replyTarget: FeedNode | null;
   quoteTarget: FeedNode | null;
   onClearTarget: () => void;
@@ -27,6 +29,8 @@ export function HumanComposer({
   targetSpace,
   humanAccounts,
   busy,
+  selectedAuthorId: controlledAuthorId,
+  onSelectAuthorId,
   replyTarget,
   quoteTarget,
   onClearTarget,
@@ -40,9 +44,14 @@ export function HumanComposer({
     return filtered.length > 0 ? filtered : [platform.allowed_node_types[0] ?? "post"];
   }, [platform.allowed_node_types]);
 
-  const [selectedAuthorId, setSelectedAuthorId] = useState<string>(
+  const [internalAuthorId, setInternalAuthorId] = useState<string>(
     humanAccounts[0]?.id ?? ""
   );
+  const selectedAuthorId = controlledAuthorId ?? internalAuthorId;
+  const setSelectedAuthorId = (id: string) => {
+    setInternalAuthorId(id);
+    onSelectAuthorId?.(id);
+  };
   const [standaloneType, setStandaloneType] = useState<NodeType>(standaloneTypes[0]);
   const [isAuthorPost, setIsAuthorPost] = useState(false);
   const [title, setTitle] = useState("");

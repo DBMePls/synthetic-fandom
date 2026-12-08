@@ -330,6 +330,36 @@ export interface ConsolidateResponse {
   pending_aftermath_count: number;
 }
 
+export type EngageAction =
+  | "like"
+  | "unlike"
+  | "dislike"
+  | "undislike"
+  | "repost"
+  | "unrepost";
+
+export interface EngageNodeInput {
+  actor_id: string;
+  action: EngageAction;
+}
+
+export interface UserProfileStats {
+  total_posts: number;
+  total_replies: number;
+  total_fanworks: number;
+  total_likes_received: number;
+  total_dislikes_received: number;
+  post_karma: number;
+  comment_karma: number;
+  total_quotes_received: number;
+}
+
+export interface UserProfileResponse {
+  user: User;
+  nodes: FeedNode[];
+  stats: UserProfileStats;
+}
+
 export interface TimeSkipResponse {
   project: Project | null;
   tick: SimulationTick;
@@ -559,4 +589,31 @@ export function updateSettings(
     method: "PUT",
     body: JSON.stringify(input),
   });
+}
+
+export function engageNode(
+  projectId: string,
+  nodeId: string,
+  input: EngageNodeInput
+): Promise<ContentNodeMetrics> {
+  return requestJson<ContentNodeMetrics>(
+    `/api/projects/${projectId}/nodes/${nodeId}/engage`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function fetchUserProfile(
+  projectId: string,
+  userId: string,
+  params?: { platform_id?: string }
+): Promise<UserProfileResponse> {
+  const suffix = params?.platform_id
+    ? `?platform_id=${encodeURIComponent(params.platform_id)}`
+    : "";
+  return requestJson<UserProfileResponse>(
+    `/api/projects/${projectId}/users/${userId}/profile${suffix}`
+  );
 }
