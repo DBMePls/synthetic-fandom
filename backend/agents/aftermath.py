@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from backend.agents.broker import mask_node_body
+from backend.agents.llm_router import LLMRouter, TickUsageTracker
+from backend.core.db import Database
+from backend.core.models import (
+    ContentNode,
+    MemeEntry,
+    Project,
+    ReadingState,
+    ReadingStatus,
+    ReceiptRef,
+    SimulationTick,
+    ZeitgeistState,
+)
+
+
+@dataclass
+class AftermathResult:
+    zeitgeist: ZeitgeistState
+    space_culture_notes: dict[str, str]
+    sim_user_updates: dict[str, dict[str, Any]]
+    swept_pending_tick_ids: list[str]
+
+
+class _NewMemeDelta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    phrase: str
+    origin_chapter: int = Field(ge=1)
+
+
+class _MacroAftermathOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    demographic_balance: str = ""
+    dominant_vibe: str = ""
+    retire_meme_ids: list[str] = Field(default_factory=list)
+    new_memes: list[_NewMemeDelta] = Field(default_factory=list)
+    fault_lines: list[str] = Field(default_factory=list)
+    fanon_myths: list[str] = Field(default_factory=list)
+    author_perception: str = ""
+    platform_splits: dict[str, str] = Field(default_factory=dict)
+    iconic_moments: list[ReceiptRef] = Field(default_factory=list)
+    active_predictions: list[ReceiptRef] = Field(default_factory=list)
+    space_culture_notes: dict[str, str] = Field(default_factory=dict)
+
+
+class _UserEvolutionDelta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str
+    new_history_bullet: str | None = None
+    updated_lenses: list[str] | None = None
+    proposed_reading_status: ReadingStatus | None = None
+
+
+class _MicroAftermathOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_updates: list[_UserEvolutionDelta] = Field(default_factory=list)
+
+
+def age_active_memes(memes: Sequence[MemeEntry]) -> list[MemeEntry]:
+    """Deterministically increment age_ticks by 1 prior to Aftermath Call A."""
+    return [
+        MemeEntry(
+            id=m.id,
+            phrase=m.phrase,
+            origin_chapter=m.origin_chapter,
+            age_ticks=m.age_ticks + 1,
+        )
+        for m in memes
+    ]
+
+
+def clamp_proposed_reading_state(
+    current: ReadingState,
+    proposed_status: ReadingStatus | None,
+    current_chapter_num: int,
+) -> ReadingState:
+    """Strictly validate and clamp Call B proposed reading_state transitions (never increases last_chapter_read)."""
+    if proposed_status is None or proposed_status == current.status:
+        return current
+
+    if current.status == "caught_up" and proposed_status == "dropped_lurking":
+        clamped_ch = max(1, min(current_chapter_num, current.last_chapter_read))
+        return ReadingState(
+            status="dropped_lurking",
+            last_chapter_read=clamped_ch,
+            attention=current.attention,
+        )
+
+    if current.status == "behind" and proposed_status == "dropped_lurking":
+        if current.last_chapter_read >= 1:
+            return ReadingState(
+                status="dropped_lurking",
+                last_chapter_read=current.last_chapter_read,
+                attention=current.attention,
+            )
+        # behind(0) clamped cleanly to osmosis_only(0)
+        return ReadingState(
+            status="osmosis_only",
+            last_chapter_read=0,
+            attention=current.attention,
+        )
+
+    if current.status == "osmosis_only" and proposed_status == "behind":
+        return ReadingState(
+            status="behind",
+            last_chapter_read=0,
+            attention=current.attention,
+        )
+
+    return current
+
+
+def _trim_words(text: str, max_words: int) -> str:
+    words = text.split()
+    if len(words) <= max_words:
+        return " ".join(words)
+    return " ".join(words[:max_words])
+
+
+def _node_engagement_score(node: ContentNode) -> float:
+    m = node.metrics
+    return (
+        m.likes
+        + (m.dislikes or 0) * 1.2
+        + (m.reposts or 0) * 1.8
+        + (m.quotes_count or 0) * 2.0
+        + m.replies_count * 2.0
+    )
+
+
+async def run_aftermath(
+    db: Database,
+    router: LLMRouter,
+    *,
+    project: Project,
+    tick: SimulationTick,
+    current_chapter_num: int,
+    tracker: TickUsageTracker | None = None,
+) -> AftermathResult:
+    """Execute Dual Parallel Batched Aftermath (Call A Macro + Call B Micro) with hard Python validation."""
+    zg_rec = db.get_zeitgeist(project.id)
+    prior_zg = zg_rec.state if zg_rec is not None else ZeitgeistState()
+    spaces = db.list_spaces(project.id, active_only=True)
+    active_space_ids = {s.space_id for s in spaces}
+    all_sim_users = db.list_sim_users(project.id, active_only=True)
+    sim_by_id = {u.id: u for u in all_sim_users}
+    all_users = db.list_users(project.id)
+    handle_by_id = {u.id: u.handle for u in all_users}
+
+    # Multi-tick sweep: current tick + any prior completed ticks with aftermath_pending == True
+    pending_ticks = [
+        t for t in db.list_pending_aftermath_ticks(project.id) if t.id != tick.id
+    ]
+    swept_pending_ids = [t.id for t in pending_ticks]
+    swept_nodes: list[ContentNode] = []
+    for tid in [tick.id, *swept_pending_ids]:
+        swept_nodes.extend(db.list_content_nodes(project.id, tick_id=tid))
+
+    # Build compact verbatim digest of top-engaged nodes (masking removed bodies)
+    ranked_nodes = sorted(swept_nodes, key=_node_engagement_score, reverse=True)
+    top_nodes = ranked_nodes[:18]
+    digest_lines = [
+        (
+            f'- node_id={n.id} | platform={n.platform_id} | space={n.space_id} '
+            f'| author=@{handle_by_id.get(n.author_id, "unknown")} | type={n.node_type} '
+            f'| likes={n.metrics.likes} replies={n.metrics.replies_count} '
+            f'quotes={n.metrics.quotes_count or 0} | "{mask_node_body(n)[:180]}"'
+        )
+        for n in top_nodes
+    ]
+    digest_text = "\n".join(digest_lines) if digest_lines else "(no nodes generated this cycle)"
+
+    # Pre-Call A deterministic meme aging
+    aged_memes = age_active_memes(prior_zg.active_memes_with_age)
+    meme_lines = [
+        f'  - id={m.id} | phrase="{m.phrase}" | origin_chapter={m.origin_chapter} '
+        f'| age_ticks={m.age_ticks}{" [STALE/OVERSATURATED]" if m.age_ticks >= 4 else ""}'
+        for m in aged_memes
+    ]
+
+    # Call A prompt (Macro Cultural Aftermath)
+    call_a_prompt = "\n\n".join(
+        [
+            f"Update the global community cultural state after Chapter {current_chapter_num} (Day {tick.sim_day}).",
+            "Keep total cultural state concise (~450-600 words total) and each space_culture_note ~60-100 words.",
+            "For active_memes_with_age: ONLY return retire_meme_ids (existing IDs to retire) and new_memes "
+            "(exact verbatim emergent nicknames/phrases quoted directly from the node snippets below; never paraphrase into dry sociological prose).",
+            "For iconic_moments (max 8) and active_predictions (max 8): ONLY emit real node_ids from the digest below.",
+            f"Existing aged memes:\n{chr(10).join(meme_lines) if meme_lines else '  (none)'}",
+            f"Prior zeitgeist summary: vibe={prior_zg.dominant_vibe!r}; fault_lines={prior_zg.fault_lines}; "
+            f"fanon_myths={prior_zg.fanon_myths}; author_perception={prior_zg.author_perception!r}",
+            "Active spaces:\n"
+            + "\n".join(
+                f"  - {s.space_id} ({s.display_name}): {s.local_culture_note or '(empty)'}"
+                for s in spaces
+            ),
+            f"Top verbatim node snippets from this cycle:\n{digest_text}",
+        ]
+    )
+
+    # Select Call B targets: 6-12 impacted participating sim users + up to 4 stalest regulars
+    post_counts: Counter[str] = Counter(
+        n.author_id for n in swept_nodes if n.author_id in sim_by_id
+    )
+    impacted_ids = [uid for uid, _ in post_counts.most_common(10)]
+    impacted_set = set(impacted_ids)
+    stalest_candidates = sorted(
+        [u for u in all_sim_users if u.id not in impacted_set],
+        key=lambda u: (u.joined_sim_day, u.reputation_score),
+    )[:4]
+    stalest_ids = {u.id for u in stalest_candidates}
+    call_b_users = [sim_by_id[uid] for uid in impacted_ids] + stalest_candidates
+
+    user_lines = [
+        (
+            f"- user_id={u.id} | handle=@{u.handle} | role={'stalest_regular' if u.id in stalest_ids else 'impacted'} "
+            f"| stubbornness={u.temperament.stubbornness if u.temperament else 0.5} "
+            f"| reading={u.reading_state.status if u.reading_state else 'unknown'}(ch {u.reading_state.last_chapter_read if u.reading_state else 0}) "
+            f"| lenses={u.current_lenses} | history={u.personal_history}"
+        )
+        for u in call_b_users
+    ]
+    call_b_prompt = "\n\n".join(
+        [
+            f"Update personal evolution for the listed simulated users after Chapter {current_chapter_num} (Day {tick.sim_day}).",
+            "For 'impacted' users: optionally provide 1 concise new_history_bullet, updated_lenses (0-3 strings), "
+            "and optional proposed_reading_status ('dropped_lurking' or 'behind' if strongly motivated; never jump readers ahead).",
+            "For 'stalest_regular' users: optionally provide lightweight updated_lenses drift only.",
+            "ONLY emit user_ids from the list below.",
+            f"Users:\n{chr(10).join(user_lines) if user_lines else '(none)'}",
+            f"Cycle digest:\n{digest_text}",
+        ]
+    )
+
+    call_a_coro = router.generate_structured(
+        call_a_prompt,
+        response_model=_MacroAftermathOutput,
+        role="structured_json",
+        temperature=0.3,
+        tracker=tracker,
+    )
+    call_b_coro = (
+        router.generate_structured(
+            call_b_prompt,
+            response_model=_MicroAftermathOutput,
+            role="structured_json",
+            temperature=0.3,
+            tracker=tracker,
+        )
+        if call_b_users
+        else asyncio.sleep(0, result=None)
+    )
+
+    res_a, res_b = await asyncio.gather(call_a_coro, call_b_coro)
+
+    # Hard Python validation for Call A
+    space_notes: dict[str, str] = {}
+    if res_a is not None and res_a.ok and res_a.parsed is not None:
+        out_a = res_a.parsed
+        retire_set = set(out_a.retire_meme_ids)
+        kept_memes = [m for m in aged_memes if m.id not in retire_set]
+        seen_phrases = {m.phrase.strip().lower() for m in kept_memes}
+        for nm in out_a.new_memes:
+            phrase = nm.phrase.strip()
+            if not phrase or phrase.lower() in seen_phrases:
+                continue
+            seen_phrases.add(phrase.lower())
+            kept_memes.append(
+                MemeEntry(
+                    id=f"meme_{uuid.uuid4().hex[:8]}",
+                    phrase=phrase,
+                    origin_chapter=max(1, min(max(1, current_chapter_num), nm.origin_chapter)),
+                    age_ticks=0,
+                )
+            )
+        final_memes = kept_memes[:12]
+
+        def _validate_receipts(refs: Sequence[ReceiptRef]) -> list[ReceiptRef]:
+            valid: list[ReceiptRef] = []
+            seen_ids: set[str] = set()
+            for ref in refs:
+                if ref.node_id in seen_ids:
+                    continue
+                if db.get_content_node(project.id, ref.node_id) is None:
+                    continue
+                seen_ids.add(ref.node_id)
+                valid.append(ref)
+                if len(valid) >= 8:
+                    break
+            return valid
+
+        new_zeitgeist = ZeitgeistState(
+            demographic_balance=_trim_words(out_a.demographic_balance, 80),
+            dominant_vibe=_trim_words(out_a.dominant_vibe, 80),
+            active_memes_with_age=final_memes,
+            fault_lines=[s.strip() for s in out_a.fault_lines if s.strip()][:5],
+            fanon_myths=[s.strip() for s in out_a.fanon_myths if s.strip()][:5],
+            author_perception=_trim_words(out_a.author_perception, 80),
+            known_figures=[],  # Phase 1 invariant: stays []
+            platform_splits={
+                k.strip(): _trim_words(v, 60)
+                for k, v in out_a.platform_splits.items()
+                if k.strip() and v.strip()
+            },
+            iconic_moments=_validate_receipts(out_a.iconic_moments),
+            active_predictions=_validate_receipts(out_a.active_predictions),
+        )
+        for sid, note in out_a.space_culture_notes.items():
+            if sid in active_space_ids and note.strip():
+                space_notes[sid] = _trim_words(note, 100)
+    else:
+        new_zeitgeist = prior_zg.model_copy(
+            update={"active_memes_with_age": aged_memes, "known_figures": []}
+        )
+
+    # Hard Python validation & clamping for Call B
+    sim_user_updates: dict[str, dict[str, Any]] = {}
+    if res_b is not None and res_b.ok and res_b.parsed is not None:
+        for delta in res_b.parsed.user_updates:
+            user = sim_by_id.get(delta.user_id)
+            if user is None or user.account_role != "sim" or user.reading_state is None:
+                continue
+            update_fields: dict[str, Any] = {}
+            if delta.user_id not in stalest_ids and delta.new_history_bullet:
+                bullet = delta.new_history_bullet.strip()
+                if bullet:
+                    update_fields["personal_history"] = [
+                        *user.personal_history,
+                        bullet,
+                    ][-4:]
+            if delta.updated_lenses is not None:
+                cleaned_lenses = [
+                    s.strip() for s in delta.updated_lenses if s.strip()
+                ][:3]
+                update_fields["current_lenses"] = cleaned_lenses
+            if delta.user_id not in stalest_ids and delta.proposed_reading_status is not None:
+                clamped_rs = clamp_proposed_reading_state(
+                    user.reading_state,
+                    delta.proposed_reading_status,
+                    current_chapter_num,
+                )
+                if clamped_rs != user.reading_state:
+                    update_fields["reading_state"] = clamped_rs
+            if update_fields:
+                sim_user_updates[user.id] = update_fields
+
+    return AftermathResult(
+        zeitgeist=new_zeitgeist,
+        space_culture_notes=space_notes,
+        sim_user_updates=sim_user_updates,
+        swept_pending_tick_ids=swept_pending_ids,
+    )
