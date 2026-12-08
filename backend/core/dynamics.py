@@ -211,13 +211,13 @@ def compute_participation_budget(
         # Allow modest headroom above current cast for newly spawned users in this tick
         total = min(total, max(3, active_sim_count + 12))
 
-    wave_1_count = max(1, round(total * 0.30))
+    wave_1_count = max(1, round(total * 0.25))
     if wave_1_count <= 2:
         # ARCHITECTURE.md: skip wave_1a cleanly as a no-op when Wave 1 count <= 2
         wave_1a_count = 0
         wave_1b_count = wave_1_count
     else:
-        wave_1a_count = max(1, round(wave_1_count * 0.28))
+        wave_1a_count = max(1, round(wave_1_count * 0.30))
         wave_1b_count = wave_1_count - wave_1a_count
 
     remainder = max(0, total - wave_1_count)
@@ -228,8 +228,8 @@ def compute_participation_budget(
     elif remainder == 2:
         wave_2a_count, wave_2b_count, wave_3_count = 1, 0, 1
     else:
-        wave_2a_count = max(1, round(total * 0.34))
-        wave_2b_count = max(0, round(total * 0.21))
+        wave_2a_count = max(1, round(total * 0.36))
+        wave_2b_count = max(1, round(total * 0.24))
         if wave_2a_count + wave_2b_count > remainder - 1:
             overflow = (wave_2a_count + wave_2b_count) - (remainder - 1)
             trim_2b = min(wave_2b_count, overflow)
@@ -613,6 +613,7 @@ def compute_pass2_metrics(
     cartridges: Mapping[str, PlatformCartridge],
     external_quote_counts: Mapping[str, int] | None = None,
     relationships: Sequence[UserRelationship] = (),
+    all_project_nodes: Sequence[ContentNode] | None = None,
     rng: random.Random | None = None,
 ) -> dict[str, ContentNodeMetrics]:
     """Metric Pass 2: recalculate metrics from actual Wave 2-3 reply/quote volume & friction."""
@@ -626,7 +627,16 @@ def compute_pass2_metrics(
         for nid, cnt in external_quote_counts.items():
             quote_counts[nid] += max(0, cnt)
 
-    for node in all_tick_nodes:
+    # Deduplicate full graph by node.id when all_project_nodes is provided
+    if all_project_nodes is not None:
+        graph_by_id: dict[str, ContentNode] = {n.id: n for n in all_project_nodes}
+        for n in all_tick_nodes:
+            graph_by_id[n.id] = n
+        graph_nodes: Sequence[ContentNode] = list(graph_by_id.values())
+    else:
+        graph_nodes = all_tick_nodes
+
+    for node in graph_nodes:
         thread_groups[node.root_id].append(node)
         if node.parent_id is not None:
             direct_children[node.parent_id] += 1
@@ -722,6 +732,34 @@ def compute_pass2_metrics(
             views=views,
             replies_count=replies_count,
         )
+
+    # Propagate exact replies_count & target-gated quotes_count onto any prior-tick targets
+    if all_project_nodes is not None:
+        tick_ids = {n.id for n in all_tick_nodes}
+        for node in graph_nodes:
+            if node.id in tick_ids:
+                continue
+            cartridge = cartridges.get(node.platform_id)
+            if cartridge is None:
+                continue
+            caps = cartridge.metric_capabilities
+            if cartridge.replies_count_mode == "subtree" and node.id == node.root_id:
+                expected_replies = subtree_descendants[node.id]
+            else:
+                expected_replies = direct_children[node.id]
+            expected_quotes = (
+                quote_counts[node.id] if caps.get("supports_quotes") else None
+            )
+            if (
+                expected_replies != node.metrics.replies_count
+                or expected_quotes != node.metrics.quotes_count
+            ):
+                results[node.id] = node.metrics.model_copy(
+                    update={
+                        "replies_count": expected_replies,
+                        "quotes_count": expected_quotes,
+                    }
+                )
     return results
 
 

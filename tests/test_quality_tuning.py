@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+from backend.agents.broker import (
+    build_agent_prompt,
+    compute_momentary_register,
+    resolve_story_access,
+    select_feed_candidates,
+)
+from backend.agents.llm_router import LLMRouter, LLMRouterConfig, ProviderResponse
+from backend.agents.spawner import spawn_user_cohort
+from backend.core.db import Database
+from backend.core.dynamics import compute_pass2_metrics
+from backend.core.engine import SimulationEngine
+from backend.core.models import (
+    ContentNode,
+    ContentNodeMetrics,
+    ContentNodePayload,
+    FandomEra,
+    KnownFigure,
+    MemeEntry,
+    ReadingState,
+    ReceiptRef,
+    StorySignals,
+    User,
+    UserRelationship,
+    UserTemperament,
+    ZeitgeistState,
+)
+from backend.platforms.registry import get_registry
+from tests.test_engine import _FullEngineMockAdapter
+
+
+def _make_user(
+    project_id: str,
+    uid: str,
+    handle: str,
+    *,
+    reading_status: str = "caught_up",
+    last_chapter_read: int = 2,
+    active_spaces: list[str],
+) -> User:
+    return User(
+        id=uid,
+        project_id=project_id,
+        handle=handle,
+        display_name=handle.title(),
+        account_role="sim",
+        joined_chapter=1,
+        joined_sim_day=1,
+        is_dormant=False,
+        is_mod_spaces=[],
+        reputation_score=3.0,
+        activity_drive=0.7,
+        identity_anchor="Impatient reader who loves messy character dynamics and hates filler.",
+        style_fingerprint="lowercase, brief bursts, minimal punctuation",
+        temperament=UserTemperament(
+            irony_shield=0.5, friction=0.6, stubbornness=0.5, effort=0.45
+        ),
+        reading_state=ReadingState(
+            status=reading_status,  # type: ignore[arg-type]
+            last_chapter_read=last_chapter_read,
+            attention=0.6,
+        ),
+        current_lenses=["character tension", "pacing"],
+        personal_history=["First bullet", "Second bullet", "Third bullet"],
+        active_platforms=["pwitter", "veddit"],
+        active_spaces=active_spaces,
+    )
+
+
+def test_spawner_prompt_forbids_day_job_caricatures(tmp_path: Path) -> None:
+    db = Database(tmp_path / "spawn_q.db")
+    db.init_schema()
+    proj = db.create_project("Quality Story", "original", "niche")
+    captured_prompts: list[str] = []
+
+    class _CaptureAdapter:
+        async def generate(self, **kwargs: Any) -> ProviderResponse:
+            captured_prompts.append(kwargs.get("prompt", ""))
+            return ProviderResponse(
+                text=json.dumps(
+                    {
+                        "users": [
+                            {
+                                "handle": "casual_fan_1",
+                                "display_name": "Casual Fan",
+                                "identity_anchor": "Reads serials late at night for character drama and ignores lore dumps.",
+                                "style_fingerprint": "lowercase, short lines",
+                                "temperament": {
+                                    "stubbornness": 0.4,
+                                    "friction": 0.5,
+                                    "irony_shield": 0.6,
+                                    "effort": 0.85,
+                                },
+                                "current_lenses": ["character drama"],
+                                "activity_drive": 0.7,
+                                "has_recurring_output_habit": False,
+                            }
+                        ]
+                    }
+                )
+            )
+
+        async def count_tokens(self, **kwargs: Any) -> int:
+            return 100
+
+        async def create_cache(self, **kwargs: Any) -> tuple[str, int]:
+            return "c1", 100
+
+        async def delete_cache(self, cache_id: str) -> None:
+            return None
+
+    router = LLMRouter(LLMRouterConfig(), gemini_adapter=_CaptureAdapter())
+    asyncio.run(
+        spawn_user_cohort(
+            router,
+            project=proj,
+            signals=StorySignals(),
+            count=1,
+            current_chapter_num=1,
+            current_sim_day=1,
+            checkpoint_k=None,
+            existing_users=[],
+            default_spaces_by_platform={"pwitter": ["pwitter:global"]},
+            rng=random.Random(1),
+        )
+    )
+    assert captured_prompts
+    p = captured_prompts[0]
+    assert "Do NOT define readers by niche technical professions" in p
+    assert "reading taste" in p.lower()
+
+
+def test_compact_wave2_reply_prompt_size_and_word_ceilings(tmp_path: Path) -> None:
+    db = Database(tmp_path / "prompt_q.db")
+    db.init_schema()
+    proj = db.create_project("Compact Prompt Story", "original", "mid")
+    pw_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "pwitter")
+    cart = get_registry().get("pwitter")
+
+    u1 = _make_user(proj.id, "u1", "alice", active_spaces=[pw_space.space_id])
+    u2 = _make_user(proj.id, "u2", "bob", active_spaces=[pw_space.space_id])
+    db.insert_users([u1, u2])
+    tick = db.create_tick(proj.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=2)
+
+    root = ContentNode(
+        id="n_root",
+        project_id=proj.id,
+        platform_id="pwitter",
+        space_id=pw_space.space_id,
+        parent_id=None,
+        root_id="n_root",
+        node_type="post",
+        author_id="u1",
+        tick_id=tick.id,
+        stage="wave_1b",
+        sim_day=1,
+        sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(body="That ending was wild.", tags=["ch2"]),
+        metrics=ContentNodeMetrics(likes=10),
+        status="active",
+    )
+    db.insert_content_nodes([root])
+
+    # Rich Zeitgeist + Eras + Relationships that would previously bloat prompts > 6,000 chars
+    rich_zg = ZeitgeistState(
+        dominant_vibe="A" * 300,
+        fault_lines=["F" * 200, "G" * 200],
+        fanon_myths=["M" * 200],
+        author_perception="P" * 250,
+        active_memes_with_age=[
+            MemeEntry(id=f"m{i}", phrase=f"phrase {i}", origin_chapter=1, age_ticks=1)
+            for i in range(6)
+        ],
+        known_figures=[
+            KnownFigure(user_id="u1", handle="alice", note="N" * 150)
+        ],
+        iconic_moments=[
+            ReceiptRef(node_id="n_root", author_handle="alice", chapter_num=1, note="R" * 150)
+        ],
+    )
+    eras = [
+        FandomEra(
+            id="e1",
+            project_id=proj.id,
+            era_index=1,
+            title="Era One",
+            chapter_range="Ch 1-2",
+            sim_day_range="Day 1-5",
+            summary="E" * 250,
+        )
+    ]
+    rels = [
+        UserRelationship(
+            project_id=proj.id,
+            user_a_id="u2",
+            user_b_id="u1",
+            interaction_count=3,
+            affinity=0.5,
+            memory_note="Agreed on chapter 1.",
+            last_sim_day=1,
+        )
+    ]
+
+    access = resolve_story_access(
+        u2,
+        current_chapter_num=2,
+        wave_stage="wave_2a",
+        full_story_cache=None,
+        checkpoint_cache=None,
+        checkpoint_k=None,
+        latest_chapter=None,
+        project=proj,
+        force_detached=True,
+    )
+    reg = compute_momentary_register(u2, cart, rng=random.Random(1))
+    bp = build_agent_prompt(
+        db=db,
+        project=proj,
+        user=u2,
+        cartridge=cart,
+        space=pw_space,
+        node_type="reply",
+        wave_stage="wave_2a",
+        current_chapter_num=2,
+        current_sim_day=2,
+        current_tick_id=tick.id,
+        zeitgeist=rich_zg,
+        story_access=access,
+        register=reg,
+        target_node=root,
+        relationships=rels,
+        handle_by_id={"u1": "alice", "u2": "bob"},
+        eras=eras,
+    )
+    assert len(bp.prompt) <= 3000
+    assert "ALWAYS overrides Writing mechanics" in bp.prompt
+    assert "Release metadata:" not in bp.prompt
+    assert "Era One" not in bp.prompt
+    assert "Notable past posts:" not in bp.prompt
+
+
+def test_current_tick_wave2_targeting_and_cross_tick_replies_count(tmp_path: Path) -> None:
+    db = Database(tmp_path / "target_q.db")
+    db.init_schema()
+    proj = db.create_project("Recency Story", "original", "mid")
+    vd_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "veddit")
+    cart = get_registry().get("veddit")
+
+    u_cu = _make_user(
+        proj.id, "ucu", "caught_user", reading_status="caught_up", last_chapter_read=2, active_spaces=[vd_space.space_id]
+    )
+    u_bh = _make_user(
+        proj.id, "ubh", "behind_user", reading_status="behind", last_chapter_read=1, active_spaces=[vd_space.space_id]
+    )
+    u_op = _make_user(
+        proj.id, "uop", "op_user", reading_status="caught_up", last_chapter_read=2, active_spaces=[vd_space.space_id]
+    )
+    db.insert_users([u_cu, u_bh, u_op])
+
+    t1 = db.create_tick(proj.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=1)
+    t2 = db.create_tick(proj.id, "chapter_drop", start_sim_day=2, sim_day=3, chapter_num=2)
+
+    old_node = ContentNode(
+        id="old_root",
+        project_id=proj.id,
+        platform_id="veddit",
+        space_id=vd_space.space_id,
+        parent_id=None,
+        root_id="old_root",
+        node_type="thread",
+        author_id="uop",
+        tick_id=t1.id,
+        stage="wave_1b",
+        sim_day=1,
+        sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(title="Old Ch 1 Thread", body="Old body", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=50, replies_count=0),
+        status="active",
+    )
+    new_node = ContentNode(
+        id="new_root",
+        project_id=proj.id,
+        platform_id="veddit",
+        space_id=vd_space.space_id,
+        parent_id=None,
+        root_id="new_root",
+        node_type="thread",
+        author_id="uop",
+        tick_id=t2.id,
+        stage="wave_1b",
+        sim_day=2,
+        sim_timestamp="Day 0002 10:00",
+        payload=ContentNodePayload(title="New Ch 2 Thread", body="New body", tags=["ch2"]),
+        metrics=ContentNodeMetrics(likes=5, replies_count=0),
+        status="active",
+    )
+    db.insert_content_nodes([old_node, new_node])
+
+    tick_ch_map = {t1.id: 1, t2.id: 2}
+    # caught_up strictly gets current-tick node only
+    cu_cands = select_feed_candidates(
+        u_cu,
+        cart,
+        [old_node, new_node],
+        nodes_by_id={"old_root": old_node, "new_root": new_node},
+        author_reputations={"uop": 3.0},
+        current_chapter_num=2,
+        tick_chapter_map=tick_ch_map,
+        current_tick_id=t2.id,
+        restrict_to_current_tick=True,
+        current_sim_day=2,
+        rng=random.Random(1),
+    )
+    assert [c.id for c in cu_cands] == ["new_root"]
+
+    # behind user can still target prior-tick Ch 1 node
+    bh_cands = select_feed_candidates(
+        u_bh,
+        cart,
+        [old_node, new_node],
+        nodes_by_id={"old_root": old_node, "new_root": new_node},
+        author_reputations={"uop": 3.0},
+        current_chapter_num=2,
+        tick_chapter_map=tick_ch_map,
+        current_tick_id=t2.id,
+        restrict_to_current_tick=True,
+        current_sim_day=2,
+        rng=random.Random(1),
+    )
+    assert "old_root" in [c.id for c in bh_cands]
+
+    # Cross-tick Pass 2 replies_count zero-drift check
+    cross_reply = ContentNode(
+        id="cr1",
+        project_id=proj.id,
+        platform_id="veddit",
+        space_id=vd_space.space_id,
+        parent_id="old_root",
+        root_id="old_root",
+        node_type="reply",
+        author_id="ubh",
+        tick_id=t2.id,
+        stage="wave_2a",
+        sim_day=2,
+        sim_timestamp="Day 0002 12:00",
+        payload=ContentNodePayload(body="Just caught up to Ch 1!", tags=["ch1"]),
+        metrics=ContentNodeMetrics(),
+        status="active",
+    )
+    pass2 = compute_pass2_metrics(
+        [new_node, cross_reply],
+        dynamics=proj.dynamics,
+        author_reputations={"uop": 3.0, "ubh": 1.0},
+        author_frictions={"uop": 0.5, "ubh": 0.5},
+        cartridges={"veddit": cart},
+        all_project_nodes=[old_node, new_node, cross_reply],
+        rng=random.Random(1),
+    )
+    assert "old_root" in pass2
+    assert pass2["old_root"].replies_count == 1
+
+
+def test_chapter_drop_zero_wave2_orphan_roots_and_staggered_reactive_wave(tmp_path: Path) -> None:
+    db = Database(tmp_path / "density_q.db")
+    db.init_schema()
+    proj = db.create_project("Density Story", "original", "mid")
+    router = LLMRouter(
+        LLMRouterConfig(min_explicit_cache_tokens=1000, retry_base_delay_seconds=0.0),
+        gemini_adapter=_FullEngineMockAdapter(),
+    )
+    engine = SimulationEngine(db, router, rng=random.Random(11))
+
+    tick = asyncio.run(
+        engine.run_chapter_drop(proj.id, title="Chapter 1", raw_text="A sharp turn at the gate.")
+    )
+    assert isinstance(tick.metadata.cache_stats.get("caught_up_user_ids"), list)
+    nodes = db.list_content_nodes(proj.id, tick_id=tick.id)
+    w2_nodes = [n for n in nodes if n.stage in ("wave_2a", "wave_2b")]
+    # Zero orphan roots in Wave 2a / 2b: every node must be a reply or quote
+    assert all(n.node_type in ("reply", "quote") for n in w2_nodes)
+
+    # Staggered reactive_wave + token_usage accumulation on consolidate
+    author = db.get_human_author(proj.id)
+    pw_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "pwitter")
+    hi_tick = asyncio.run(
+        engine.run_human_intervention(
+            proj.id,
+            author_id=author.id,
+            platform_id="pwitter",
+            space_id=pw_space.space_id,
+            node_type="post",
+            body="Big reveal coming next chapter!",
+        )
+    )
+    before_calls = hi_tick.metadata.token_usage.get("total_calls", 0)
+    cons_tick = asyncio.run(engine.consolidate_pending_aftermath(proj.id))
+    assert cons_tick is not None
+    after_calls = cons_tick.metadata.token_usage.get("total_calls", 0)
+    assert after_calls > before_calls

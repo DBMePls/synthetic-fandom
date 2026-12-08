@@ -4,7 +4,7 @@ import json
 import random
 import re
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -546,9 +546,25 @@ class SimulationEngine:
                         "newcomer_share": budget.newcomer_share,
                         "spawn_count": budget.spawn_count,
                     }
+                    caught_up_ids = sorted(
+                        {
+                            *(
+                                uid
+                                for uid, rs in rs_res.updated_states.items()
+                                if rs.status == "caught_up"
+                            ),
+                            *(
+                                u.id
+                                for u in spawned_users
+                                if u.reading_state is not None
+                                and u.reading_state.status == "caught_up"
+                            ),
+                        }
+                    )
                     new_cache_stats = dict(tick.metadata.cache_stats)
                     new_cache_stats["checkpoint_k"] = rs_res.checkpoint_k
                     new_cache_stats["budget"] = budget_dict
+                    new_cache_stats["caught_up_user_ids"] = caught_up_ids
                     new_meta = tick.metadata.model_copy(
                         update={
                             "catalysts": dyn_res.catalysts,
@@ -955,12 +971,26 @@ class SimulationEngine:
                         current_chapter_num=chapter_num,
                     )
                     w2a_prompts: list[BrokeredPrompt] = []
+                    w2a_picked_counts: Counter[str] = Counter()
                     for u in w2a_users:
                         picked = self._pick_user_platform_and_space(u, spaces_by_id)
                         if picked is None:
                             continue
                         cart, sp = picked
-                        ntype = sample_node_type_for_wave(u, cart, "wave_2a", rng=self.rng)
+                        interactive_types: list[NodeType] = [
+                            nt
+                            for nt in cart.allowed_node_types
+                            if nt in ("reply", "quote")
+                        ]
+                        if not interactive_types:
+                            continue
+                        ntype = sample_node_type_for_wave(
+                            u,
+                            cart,
+                            "wave_2a",
+                            allowed_override=interactive_types,
+                            rng=self.rng,
+                        )
                         action: Any = "quote" if ntype == "quote" else "reply"
                         candidates = select_feed_candidates(
                             u,
@@ -972,23 +1002,30 @@ class SimulationEngine:
                             action_type=action,
                             current_chapter_num=chapter_num,
                             tick_chapter_map=tick_chapter_map,
+                            current_tick_id=tick.id,
+                            restrict_to_current_tick=True,
+                            current_sim_day=tick.start_sim_day,
+                            already_targeted_counts=w2a_picked_counts,
                             rng=self.rng,
-                            limit=3,
+                            limit=5,
                         )
                         target_node: ContentNode | None = None
                         quoted_node: ContentNode | None = None
                         bleed_exposed = False
+                        if not candidates:
+                            continue
+                        top_weights = [4.0, 2.5, 1.5, 1.0, 0.7][: len(candidates)]
+                        chosen_cand = self.rng.choices(
+                            candidates, weights=top_weights, k=1
+                        )[0]
+                        w2a_picked_counts[chosen_cand.id] += 1
                         if ntype == "reply":
-                            if not candidates:
-                                continue
-                            target_node = candidates[0]
+                            target_node = chosen_cand
                             bleed_exposed = is_candidate_bleed_for_behind(
                                 target_node, u, tick_chapter_map, chapter_num
                             )
                         elif ntype == "quote":
-                            if not candidates:
-                                continue
-                            quoted_node = candidates[0]
+                            quoted_node = chosen_cand
                             bleed_exposed = is_candidate_bleed_for_behind(
                                 quoted_node, u, tick_chapter_map, chapter_num
                             )
@@ -1118,8 +1155,17 @@ class SimulationEngine:
                         )
                         reg = compute_momentary_register(orig_author, cart, rng=self.rng)
                         own_intra = [n for n in tick_nodes if n.author_id == orig_author.id]
+                        interactive_2b: list[NodeType] = [
+                            nt
+                            for nt in cart.allowed_node_types
+                            if nt in ("reply", "quote")
+                        ]
                         w2b_type = sample_node_type_for_wave(
-                            orig_author, cart, "wave_2b", rng=self.rng
+                            orig_author,
+                            cart,
+                            "wave_2b",
+                            allowed_override=interactive_2b or None,
+                            rng=self.rng,
                         )
                         w2b_prompts.append(
                             build_agent_prompt(
@@ -1136,6 +1182,8 @@ class SimulationEngine:
                                 zeitgeist=zeitgeist,
                                 story_access=access,
                                 register=reg,
+                                days_since_last_chapter=tick.metadata.days_since_last_chapter,
+                                cadence_trend=tick.metadata.cadence_trend,
                                 overused_openers=openers_w2,
                                 intra_tick_own_nodes=own_intra,
                                 target_node=reply_node if w2b_type == "reply" else None,
@@ -1146,34 +1194,44 @@ class SimulationEngine:
                             )
                         )
 
-                    # 7b. Fresh bystanders piling onto high-friction Wave 2a replies/quotes
-                    if bystander_slots > 0 and w2a_nodes:
+                    # 7b. Fresh bystanders piling onto high-friction Wave 2a / Wave 1 replies
+                    bystander_pool = [
+                        n
+                        for n in tick_nodes
+                        if n.stage == "wave_2a"
+                        or (n.stage in ("wave_1a", "wave_1b") and n.parent_id is not None)
+                    ]
+                    if bystander_slots > 0 and bystander_pool:
                         bystanders = self._sample_participants(
                             active_sim_users,
                             bystander_slots,
                             newcomer_share=budget.newcomer_share,
                             current_chapter_num=chapter_num,
                         )
-                        sorted_w2a = sorted(
-                            w2a_nodes,
-                            key=lambda n: root_friction.get(n.root_id, 0.5),
+                        sorted_bystander_targets = sorted(
+                            bystander_pool,
+                            key=lambda n: (
+                                1 if n.stage == "wave_2a" else 0,
+                                root_friction.get(n.root_id, 0.5),
+                            ),
                             reverse=True,
                         )
                         for u in bystanders:
-                            target = next(
-                                (
-                                    cand
-                                    for cand in sorted_w2a
-                                    if cand.author_id != u.id
-                                    and cand.space_id in u.active_spaces
-                                    and cand.status == "active"
-                                    and nodes_by_id.get(cand.root_id, cand).status == "active"
-                                    and (u.id, cand.id) not in used_pairs
-                                ),
-                                None,
-                            )
-                            if target is None:
+                            eligible_targets = [
+                                cand
+                                for cand in sorted_bystander_targets
+                                if cand.author_id != u.id
+                                and cand.space_id in u.active_spaces
+                                and cand.status == "active"
+                                and cand.node_type != "mod_notice"
+                                and nodes_by_id.get(cand.root_id, cand).status == "active"
+                                and (u.id, cand.id) not in used_pairs
+                            ]
+                            if not eligible_targets:
                                 continue
+                            top_b = eligible_targets[:5]
+                            b_weights = [4.0, 2.5, 1.5, 1.0, 0.7][: len(top_b)]
+                            target = self.rng.choices(top_b, weights=b_weights, k=1)[0]
                             sp = spaces_by_id.get(target.space_id)
                             if sp is None:
                                 continue
@@ -1194,8 +1252,17 @@ class SimulationEngine:
                             )
                             reg = compute_momentary_register(u, cart, rng=self.rng)
                             own_intra = [n for n in tick_nodes if n.author_id == u.id]
+                            interactive_b: list[NodeType] = [
+                                nt
+                                for nt in cart.allowed_node_types
+                                if nt in ("reply", "quote")
+                            ]
                             w2b_type = sample_node_type_for_wave(
-                                u, cart, "wave_2b", rng=self.rng
+                                u,
+                                cart,
+                                "wave_2b",
+                                allowed_override=interactive_b or None,
+                                rng=self.rng,
                             )
                             w2b_prompts.append(
                                 build_agent_prompt(
@@ -1212,6 +1279,8 @@ class SimulationEngine:
                                     zeitgeist=zeitgeist,
                                     story_access=access,
                                     register=reg,
+                                    days_since_last_chapter=tick.metadata.days_since_last_chapter,
+                                    cadence_trend=tick.metadata.cadence_trend,
                                     overused_openers=openers_w2,
                                     intra_tick_own_nodes=own_intra,
                                     target_node=target if w2b_type == "reply" else None,
@@ -1314,6 +1383,7 @@ class SimulationEngine:
                             if cand.remove_node_id is not None:
                                 status_updates[cand.remove_node_id] = "removed"
 
+                    all_proj_for_mod = self.db.list_content_nodes(project.id)
                     pass2_metrics = compute_pass2_metrics(
                         [*tick_nodes, *mod_nodes],
                         dynamics=project.dynamics,
@@ -1321,6 +1391,7 @@ class SimulationEngine:
                         author_frictions=friction_map,
                         cartridges=cartridges,
                         relationships=all_relationships,
+                        all_project_nodes=[*all_proj_for_mod, *mod_nodes],
                         rng=self.rng,
                     )
                     self.db.commit_stage_nodes(
@@ -1465,6 +1536,7 @@ class SimulationEngine:
                         u.id: (u.temperament.friction if u.temperament else 0.5)
                         for u in active_sim_users
                     }
+                    all_proj_for_w3 = self.db.list_content_nodes(project.id)
                     pass2_w3 = compute_pass2_metrics(
                         all_w1_3,
                         dynamics=project.dynamics,
@@ -1472,6 +1544,7 @@ class SimulationEngine:
                         author_frictions=friction_map,
                         cartridges=cartridges,
                         relationships=all_relationships,
+                        all_project_nodes=[*all_proj_for_w3, *w3_nodes],
                         rng=self.rng,
                     )
                     self.db.commit_stage_nodes(
@@ -1777,13 +1850,16 @@ class SimulationEngine:
             tracker=tracker,
         )
         telemetry = tracker.to_tick_metadata_fields()
+        merged_token_usage = dict(refreshed_tick.metadata.token_usage)
+        for k, v in telemetry["token_usage"].items():
+            merged_token_usage[k] = merged_token_usage.get(k, 0) + v
         merged_cache_stats = {
             **refreshed_tick.metadata.cache_stats,
             **telemetry["cache_stats"],
         }
         merged_meta = refreshed_tick.metadata.model_copy(
             update={
-                "token_usage": telemetry["token_usage"],
+                "token_usage": merged_token_usage,
                 "cache_stats": merged_cache_stats,
                 "warnings": list(
                     dict.fromkeys(
@@ -2269,6 +2345,7 @@ class SimulationEngine:
                                 action_type=action,
                                 current_chapter_num=max(1, chapter_num),
                                 tick_chapter_map=tick_chapter_map,
+                                current_sim_day=tick.sim_day,
                                 rng=self.rng,
                                 limit=5,
                             )
@@ -2367,17 +2444,14 @@ class SimulationEngine:
                         author_frictions=friction_map,
                         cartridges=cartridges,
                         relationships=all_relationships,
+                        all_project_nodes=[*all_project_nodes, *wave_nodes],
                         rng=self.rng,
                     )
-                    target_updates = compute_target_count_updates(
-                        wave_nodes, nodes_by_id, cartridges
-                    )
-                    merged_metrics = {**target_updates, **new_metrics}
                     self.db.commit_stage_nodes(
                         tick.id,
                         "time_skip_wave",
                         wave_nodes,
-                        metric_updates=merged_metrics or None,
+                        metric_updates=new_metrics or None,
                     )
 
                 await session.evict_all()
@@ -2692,8 +2766,26 @@ class SimulationEngine:
                         for rel in all_relationships:
                             rels_by_user[rel.user_a_id].append(rel)
 
-                        reactive_prompts: list[BrokeredPrompt] = []
-                        for u in reactors:
+                        true_days_since_last = (
+                            max(0, tick.sim_day - project.last_chapter_sim_day)
+                            if project.last_chapter_num > 0
+                            else 0
+                        )
+                        parent_words = re.findall(
+                            r"[a-z0-9]+", human_node.payload.body.lower()
+                        )
+                        base_openers: list[str] = (
+                            [" ".join(parent_words[: min(3, len(parent_words))])]
+                            if len(parent_words) >= 2
+                            else []
+                        )
+
+                        def _build_reactive_prompt(
+                            u: User,
+                            *,
+                            prior_nodes: Sequence[ContentNode] = (),
+                            extra_openers: Sequence[str] = (),
+                        ) -> BrokeredPrompt:
                             ntype = sample_node_type_for_wave(
                                 u, cart, "reactive_wave", rng=self.rng
                             )
@@ -2721,28 +2813,32 @@ class SimulationEngine:
                                 rng=self.rng,
                             )
                             reg = compute_momentary_register(u, cart, rng=self.rng)
-                            reactive_prompts.append(
-                                build_agent_prompt(
-                                    db=self.db,
-                                    project=project,
-                                    user=u,
-                                    cartridge=cart,
-                                    space=sp,
-                                    node_type=ntype,
-                                    wave_stage="reactive_wave",
-                                    current_chapter_num=max(1, chapter_num),
-                                    current_sim_day=tick.sim_day,
-                                    current_tick_id=tick.id,
-                                    zeitgeist=zeitgeist,
-                                    story_access=access,
-                                    register=reg,
-                                    target_node=t_node,
-                                    quoted_node=q_node,
-                                    relationships=rels_by_user.get(u.id, ()),
-                                    handle_by_id=handle_by_id,
-                                    author_roles_by_id=author_roles_by_id,
-                                    eras=eras,
-                                )
+                            combined_openers = list(
+                                dict.fromkeys([*base_openers, *extra_openers])
+                            )
+                            return build_agent_prompt(
+                                db=self.db,
+                                project=project,
+                                user=u,
+                                cartridge=cart,
+                                space=sp,
+                                node_type=ntype,
+                                wave_stage="reactive_wave",
+                                current_chapter_num=max(1, chapter_num),
+                                current_sim_day=tick.sim_day,
+                                current_tick_id=tick.id,
+                                zeitgeist=zeitgeist,
+                                story_access=access,
+                                register=reg,
+                                days_since_last_chapter=true_days_since_last,
+                                wave_1a_snippets=prior_nodes,
+                                overused_openers=combined_openers,
+                                target_node=t_node,
+                                quoted_node=q_node,
+                                relationships=rels_by_user.get(u.id, ()),
+                                handle_by_id=handle_by_id,
+                                author_roles_by_id=author_roles_by_id,
+                                eras=eras,
                             )
 
                         human_min = (
@@ -2755,19 +2851,52 @@ class SimulationEngine:
                             _format_sim_timestamp(
                                 tick.sim_day, min(1439, human_min + 2 + idx * 2)
                             )
-                            for idx in range(max(1, len(reactive_prompts)))
+                            for idx in range(max(1, len(reactors)))
                         ]
-                        reactive_nodes = await generate_wave_nodes(
-                            self.router,
-                            reactive_prompts,
-                            tick_id=tick.id,
-                            stage="reactive_wave",
-                            sim_day=tick.sim_day,
-                            timestamps=r_timestamps,
-                            current_chapter_num=max(1, chapter_num),
-                            tracker=tracker,
-                            allow_detached_overflow=True,
-                        )
+                        reactive_nodes: list[ContentNode] = []
+                        if reactors:
+                            # Stagger responder 0 first so responders 1..N avoid parroting the same opener
+                            first_prompt = _build_reactive_prompt(reactors[0])
+                            first_nodes = await generate_wave_nodes(
+                                self.router,
+                                [first_prompt],
+                                tick_id=tick.id,
+                                stage="reactive_wave",
+                                sim_day=tick.sim_day,
+                                timestamps=[r_timestamps[0]],
+                                current_chapter_num=max(1, chapter_num),
+                                tracker=tracker,
+                                allow_detached_overflow=True,
+                            )
+                            reactive_nodes.extend(first_nodes)
+                            if len(reactors) > 1:
+                                extra_op = extract_overused_openers(
+                                    [human_node, *first_nodes]
+                                )
+                                for fn in first_nodes:
+                                    fw = re.findall(r"[a-z0-9]+", fn.payload.body.lower())
+                                    if len(fw) >= 2:
+                                        extra_op.append(" ".join(fw[: min(3, len(fw))]))
+                                rest_prompts = [
+                                    _build_reactive_prompt(
+                                        u,
+                                        prior_nodes=first_nodes,
+                                        extra_openers=extra_op,
+                                    )
+                                    for u in reactors[1:]
+                                ]
+                                rest_nodes = await generate_wave_nodes(
+                                    self.router,
+                                    rest_prompts,
+                                    tick_id=tick.id,
+                                    stage="reactive_wave",
+                                    sim_day=tick.sim_day,
+                                    timestamps=r_timestamps[1:],
+                                    current_chapter_num=max(1, chapter_num),
+                                    tracker=tracker,
+                                    allow_detached_overflow=True,
+                                )
+                                reactive_nodes.extend(rest_nodes)
 
                         existing_nodes_by_id = {
                             n.id: n for n in self.db.list_content_nodes(project.id)

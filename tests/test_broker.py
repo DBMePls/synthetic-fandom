@@ -271,4 +271,4 @@ def test_thread_context_self_memory_openers_and_feed_routing(tmp_db: Database) -
     assert bp.requires_title is False
     assert bp.target_node_id == "r2"
     assert "honestly i think" in bp.prompt
-    assert "Respond strictly to the target peer's claim" in bp.prompt
+    assert "Respond directly to what the target author just said" in bp.prompt

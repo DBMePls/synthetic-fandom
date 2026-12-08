@@ -287,6 +287,8 @@ async def run_aftermath(
     call_a_sections = [
         f"Update the global community cultural state after Chapter {current_chapter_num} (Day {tick.sim_day}).",
         "Keep total cultural state concise (~450-600 words total).",
+        "Write dominant_vibe, fault_lines, author_perception, known_figure_notes, platform_splits, and local_culture_note "
+        "in crisp, plain, grounded everyday English—avoid overwrought purple prose, melodramatic metaphors, or academic jargon.",
         "For space_culture_updates: emit ONE entry for EVERY active space listed below using its exact space_id, "
         "with a ~60-100 word local_culture_note describing that space's current vibe and norms.",
         f"For platform_splits: emit ONE entry for EVERY active platform ({', '.join(active_platforms)}) summarizing how its discourse differs.",

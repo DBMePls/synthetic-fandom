@@ -17,8 +17,8 @@ CARTRIDGE = BaseCartridge(
     wave_action_weights={
         "wave_1a": {"post": 0.90, "fanwork": 0.10},
         "wave_1b": {"post": 0.85, "fanwork": 0.15},
-        "wave_2a": {"reply": 0.55, "quote": 0.35, "fanwork": 0.10},
-        "wave_2b": {"reply": 0.65, "quote": 0.35},
+        "wave_2a": {"reply": 0.65, "quote": 0.35},
+        "wave_2b": {"reply": 0.75, "quote": 0.25},
         "wave_3": {"post": 0.35, "quote": 0.45, "fanwork": 0.20},
         "time_skip_wave": {"post": 0.45, "reply": 0.25, "quote": 0.15, "fanwork": 0.15},
         "reactive_wave": {"reply": 0.60, "quote": 0.35, "post": 0.05},

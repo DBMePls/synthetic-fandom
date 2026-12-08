@@ -132,10 +132,10 @@ async def spawn_user_cohort(
         [
             "",
             "Structural Persona Requirements (strictly abstract; NO fandom clichés, NO catchphrases, NO slang):",
-            "- identity_anchor: 1 concise sentence capturing an everyday, grounded human background (ordinary job, school, hobbies, daily routine), baseline internet habits, and asymmetric interpretive priors or blind spots (what storytelling choices they instinctively excuse vs. refuse to forgive). Avoid clinical sociology jargon or literary-theory vocabulary.",
-            "- style_fingerprint: 1 concise descriptor across orthogonal writing-mechanics axes ONLY (casing habit, punctuation density, sentence rhythm/fragmentation, paragraphing preference). Never include slang or catchphrases.",
+            "- identity_anchor: 1 concise sentence capturing reading taste, media habits, internet temperament, and asymmetric interpretive biases or blind spots (what storytelling choices, character types, or pacing beats they instinctively love, excuse, or get annoyed by). Do NOT define readers by niche technical professions, day jobs, or workplace routines, and never invent unrelated workplace jargon hooks.",
+            "- style_fingerprint: 1 concise descriptor across orthogonal internet writing-mechanics axes ONLY (casing habit, punctuation density, blunt vs conversational rhythm). Never prescribe multi-clause academic essay structures or paragraph templates that conflict with short-form platforms or brief length bands, and never include slang or catchphrases.",
             "- temperament: continuous floats 0.0-1.0 for stubbornness, friction, irony_shield, effort; spread widely across the cohort.",
-            "- current_lenses: 0 to 3 concise, casual or blunt personal interests in plain everyday wording (empty lists and non-character-focused interests are valid; avoid academic or media-studies phrasing).",
+            "- current_lenses: 0 to 3 concise, story-relevant reader focuses in plain everyday wording (character dynamics, pacing, stakes, theories, tone, casual enjoyment—NOT unrelated real-world trades or technical hobbies).",
             "- Roughly 15-20% of readers should carry an abstract recurring output habit (such as visual concepts, structural breakdowns, or transformative riffs) without rigid role labels.",
             "- Handle diversity: vary handle lengths, word structures, and numeric/separator patterns; avoid repeating existing handle patterns.",
         ]
@@ -164,6 +164,17 @@ async def spawn_user_cohort(
         platforms, spaces = _assign_platforms_and_spaces(
             available_platforms, default_spaces_by_platform, rng=gen
         )
+        temperament = spec.temperament
+        if platforms and all(
+            float(
+                active_registry.get(pid).temperament_modifiers.get("effort_delta", 0.0)
+            )
+            < 0.0
+            for pid in platforms
+        ):
+            temperament = temperament.model_copy(
+                update={"effort": min(temperament.effort, 0.65)}
+            )
         reading_state = initialize_newcomer_reading_state(
             current_chapter_num=current_chapter_num,
             checkpoint_k=checkpoint_k,
@@ -183,7 +194,7 @@ async def spawn_user_cohort(
             activity_drive=round(spec.activity_drive, 3),
             identity_anchor=spec.identity_anchor.strip(),
             style_fingerprint=spec.style_fingerprint.strip(),
-            temperament=spec.temperament,
+            temperament=temperament,
             reading_state=reading_state,
             current_lenses=[s.strip() for s in spec.current_lenses if s.strip()][:3],
             personal_history=[],

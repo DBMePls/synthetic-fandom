@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 import re
 from collections import Counter
@@ -90,10 +91,22 @@ _STOPWORDS: frozenset[str] = frozenset(
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 _LENGTH_BAND_DIRECTIONS: dict[LengthBand, str] = {
-    "fragment": "Length constraint (fragment): write a single ultra-brief line or sentence fragment only.",
-    "brief": "Length constraint (brief): write 1-2 casual sentences only; do not pad.",
-    "standard": "Length constraint (standard): write 1 compact paragraph.",
-    "deep": "Length constraint (deep): write a structured multi-paragraph response.",
+    "fragment": (
+        "Length constraint (fragment, <= 18 words): write a single ultra-brief line or "
+        "sentence fragment only. This length constraint ALWAYS overrides Writing mechanics."
+    ),
+    "brief": (
+        "Length constraint (brief, <= 40 words): write 1-2 casual sentences only; do not pad. "
+        "This length constraint ALWAYS overrides Writing mechanics."
+    ),
+    "standard": (
+        "Length constraint (standard, <= 95 words): write 1 compact paragraph. "
+        "This length constraint ALWAYS overrides Writing mechanics."
+    ),
+    "deep": (
+        "Length constraint (deep, <= 220 words): write a structured multi-paragraph response. "
+        "This length constraint ALWAYS overrides Writing mechanics."
+    ),
 }
 
 _FOCUS_MODE_DIRECTIONS: dict[str, str] = {
@@ -525,8 +538,9 @@ def build_relationships_context(
     handle_by_id: Mapping[str, str] | None = None,
     *,
     target_author_ids: Sequence[str] = (),
+    max_items: int = 6,
 ) -> str:
-    """Format sparse Top-6 directed relationships for prompt injection."""
+    """Format sparse Top-K directed relationships for prompt injection."""
     if not relationships:
         return ""
     target_set = set(target_author_ids)
@@ -538,7 +552,7 @@ def build_relationships_context(
             -abs(r.affinity),
             -r.last_sim_day,
         ),
-    )[:6]
+    )[:max_items]
     lines: list[str] = []
     for rel in ordered:
         raw_handle = (
@@ -612,6 +626,7 @@ def build_thread_context(
     *,
     quoted_nodes_by_id: Mapping[str, ContentNode] | None = None,
     author_roles_by_id: Mapping[str, AccountRole] | None = None,
+    compact: bool = False,
 ) -> str:
     """Include mandatory root + full ancestor chain + up to attention_window_size siblings."""
     ancestors = db.get_ancestor_chain(project_id, target_node.id)
@@ -621,10 +636,17 @@ def build_thread_context(
 
     all_in_root = db.list_content_nodes(project_id, root_id=target_node.root_id)
     siblings = [n for n in all_in_root if n.id not in ancestor_ids]
-    window_nodes = siblings[-cartridge.attention_window_size :] if cartridge.attention_window_size > 0 else []
+    max_siblings = (
+        min(3, cartridge.attention_window_size)
+        if compact
+        else cartridge.attention_window_size
+    )
+    window_nodes = siblings[-max_siblings:] if max_siblings > 0 else []
 
-    def _format_node(node: ContentNode, label: str) -> str:
+    def _format_node(node: ContentNode, label: str, *, truncate_body: bool = False) -> str:
         body = mask_node_body(node)
+        if truncate_body:
+            body = _truncate_snippet(body, max_chars=180)
         title_part = f" | Title: {node.payload.title}" if node.payload.title else ""
         quote_part = ""
         if node.payload.quoted_node_id:
@@ -658,7 +680,9 @@ def build_thread_context(
     if window_nodes:
         lines.append("Other recent replies in this thread:")
         for node in window_nodes:
-            lines.append(f"  - {_format_node(node, 'SIBLING')}")
+            lines.append(
+                f"  - {_format_node(node, 'SIBLING', truncate_body=compact)}"
+            )
 
     return "\n".join(lines)
 
@@ -740,6 +764,10 @@ def select_feed_candidates(
     action_type: Literal["reply", "quote"] = "reply",
     current_chapter_num: int = 1,
     tick_chapter_map: Mapping[str, int | None] | None = None,
+    current_tick_id: str | None = None,
+    restrict_to_current_tick: bool = False,
+    current_sim_day: int | None = None,
+    already_targeted_counts: Mapping[str, int] | None = None,
     rng: random.Random | None = None,
     limit: int = 5,
 ) -> list[ContentNode]:
@@ -748,6 +776,9 @@ def select_feed_candidates(
     allowed_spaces = set(user.active_spaces)
     affinity_by_user = {r.user_b_id: r.affinity for r in relationships}
     user_friction = user.temperament.friction if user.temperament is not None else 0.5
+    is_behind_user = (
+        user.reading_state is not None and user.reading_state.status == "behind"
+    )
 
     eligible: list[ContentNode] = []
     for node in candidates:
@@ -757,12 +788,21 @@ def select_feed_candidates(
             continue
         if node.author_id == user.id:
             continue
+        if (
+            restrict_to_current_tick
+            and current_tick_id is not None
+            and not is_behind_user
+            and node.tick_id != current_tick_id
+        ):
+            continue
 
         root_node = nodes_by_id.get(node.root_id, node)
         if action_type == "reply":
             if node.status != "active" or root_node.status != "active":
                 continue
             if node.payload.is_megathread and not can_participate_in_chapter_megathread(user):
+                continue
+            if node.node_type == "mod_notice":
                 continue
         else:
             if node.status == "removed":
@@ -786,29 +826,62 @@ def select_feed_candidates(
     for node in eligible:
         rep = author_reputations.get(node.author_id, 0.0)
         m = node.metrics
+        recency = (
+            math.exp(-0.12 * max(0, current_sim_day - node.sim_day))
+            if current_sim_day is not None
+            else 1.0
+        )
+        already_picked = (
+            already_targeted_counts.get(node.id, 0)
+            if already_targeted_counts is not None
+            else 0
+        )
+        freshness_boost = (
+            1.15
+            if (
+                node.parent_id is None
+                and not node.payload.is_megathread
+                and m.replies_count == 0
+                and already_picked == 0
+            )
+            else 0.0
+        )
         if strategy == "affinity_plus_breach":
             overlap = compute_tag_lens_overlap(
                 node.payload.tags, user.current_lenses, user_recent_tags
             )
             tie_affinity = max(0.0, affinity_by_user.get(node.author_id, 0.0))
-            base_score = 0.35 * min(1.0, rep / 10.0) + 1.2 * overlap + 0.8 * tie_affinity
+            base_score = (
+                0.35 * min(1.0, rep / 10.0)
+                + 1.2 * overlap
+                + 0.8 * tie_affinity
+                + freshness_boost
+            )
             # Small containment-breach probability for high-friction/high-engagement contrasting takes
             if gen.random() < 0.12 and (m.replies_count + (m.quotes_count or 0)) >= 2:
                 base_score += 1.0
-            score = base_score + gen.uniform(0.0, 0.15)
+            score = base_score * recency + gen.uniform(0.0, 0.15)
         else:
-            # upvote_plus_controversy
+            # upvote_plus_controversy (no mega_boost double-dip; reward comment nesting on subtree platforms)
             net_votes = m.likes - (m.dislikes or 0)
             controversy = (m.dislikes or 0) + m.replies_count * 1.5
-            mega_boost = (
-                0.8
-                if node.payload.is_megathread and can_participate_in_chapter_megathread(user)
+            nesting_boost = (
+                0.35
+                if (
+                    cartridge.replies_count_mode == "subtree"
+                    and node.parent_id is not None
+                    and node.node_type != "mod_notice"
+                )
                 else 0.0
             )
             score = (
-                0.05 * net_votes
-                + (0.15 + 0.45 * user_friction) * controversy
-                + mega_boost
+                (
+                    0.05 * net_votes
+                    + (0.15 + 0.45 * user_friction) * controversy
+                    + freshness_boost
+                    + nesting_boost
+                )
+                * recency
                 + gen.uniform(0.0, 0.15)
             )
         scored.append((score, node))
@@ -866,8 +939,17 @@ def build_agent_prompt(
         f"Platform format constraints: {cartridge.format_constraints}",
         f"Platform social dynamics: {cartridge.culture_physics}",
     ]
+    is_reply_turn = wave_stage in ("wave_2a", "wave_2b", "reactive_wave") and (
+        target_node is not None or quoted_node is not None
+    )
+
     if space.local_culture_note.strip():
-        sys_lines.append(f"Local space culture ({space.display_name}): {space.local_culture_note}")
+        culture_note = (
+            _truncate_snippet(space.local_culture_note, 220)
+            if is_reply_turn
+            else space.local_culture_note
+        )
+        sys_lines.append(f"Local space culture ({space.display_name}): {culture_note}")
     system_instruction = "\n".join(sys_lines)
 
     tenure_chapters = max(0, current_chapter_num - user.joined_chapter)
@@ -885,23 +967,27 @@ def build_agent_prompt(
         f"Current lenses: {', '.join(user.current_lenses) if user.current_lenses else 'casual browsing / none fixed'}",
     ]
     if user.personal_history:
+        hist_items = user.personal_history[-2:] if is_reply_turn else user.personal_history
         prompt_parts.append(
-            "Personal history:\n" + "\n".join(f"  - {h}" for h in user.personal_history)
+            "Personal history:\n" + "\n".join(f"  - {h}" for h in hist_items)
         )
 
-    # Release metadata
-    release_bits: list[str] = [f"Current chapter: {current_chapter_num}"]
-    if days_since_last_chapter == 0 and current_chapter_num > 1:
-        release_bits.append("Same-day multi-chapter release (0 days since previous chapter)")
-    else:
-        release_bits.append(f"Days since last chapter: {days_since_last_chapter}")
-    if word_count_delta_note:
-        release_bits.append(word_count_delta_note)
-    if cadence_trend:
-        release_bits.append(cadence_trend)
-    if has_author_note:
-        release_bits.append("An Author's Note was attached to this release.")
-    prompt_parts.append("Release metadata: " + " | ".join(release_bits))
+    # Release metadata (omitted on peer replies to keep replies focused on the parent post)
+    if not is_reply_turn:
+        release_bits: list[str] = [f"Current chapter: {current_chapter_num}"]
+        if days_since_last_chapter == 0 and current_chapter_num > 1:
+            release_bits.append(
+                "Same-day multi-chapter release (0 days since previous chapter)"
+            )
+        else:
+            release_bits.append(f"Days since last chapter: {days_since_last_chapter}")
+        if word_count_delta_note:
+            release_bits.append(word_count_delta_note)
+        if cadence_trend:
+            release_bits.append(cadence_trend)
+        if has_author_note:
+            release_bits.append("An Author's Note was attached to this release.")
+        prompt_parts.append("Release metadata: " + " | ".join(release_bits))
 
     # Layer 3 Momentary Register
     reg_lines = [
@@ -920,33 +1006,55 @@ def build_agent_prompt(
         reg_lines.append("Fragmented syntax and casual imperfection are natural here.")
     prompt_parts.append("\n".join(reg_lines))
 
-    # Filtered Zeitgeist + SQLite-hydrated receipts
-    zg_text = build_zeitgeist_context(
-        db,
-        project.id,
-        user,
-        zeitgeist,
-        current_chapter_num=current_chapter_num,
-        outsider_bleed_exposed=outsider_bleed_exposed,
-    )
-    if zg_text:
-        prompt_parts.append(zg_text)
+    # Filtered Zeitgeist + Eras: compact memes-only on peer replies; full context on standalone posts
+    if is_reply_turn:
+        rs = user.reading_state
+        is_behind_walled = (
+            rs is not None
+            and rs.status == "behind"
+            and rs.last_chapter_read < current_chapter_num
+            and not outsider_bleed_exposed
+        )
+        max_ch = rs.last_chapter_read if is_behind_walled else None
+        compact_memes = [
+            m
+            for m in zeitgeist.active_memes_with_age
+            if max_ch is None or m.origin_chapter <= max_ch
+        ][:3]
+        if compact_memes:
+            prompt_parts.append(
+                "Recurring phrases: "
+                + "; ".join(f'"{m.phrase}"' for m in compact_memes)
+            )
+    else:
+        zg_text = build_zeitgeist_context(
+            db,
+            project.id,
+            user,
+            zeitgeist,
+            current_chapter_num=current_chapter_num,
+            outsider_bleed_exposed=outsider_bleed_exposed,
+        )
+        if zg_text:
+            prompt_parts.append(zg_text)
 
-    # Compact fandom_eras chronicle (lived vs secondhand, behind-walled)
-    eras_text = build_eras_context(
-        user, eras, current_chapter_num=current_chapter_num
-    )
-    if eras_text:
-        prompt_parts.append(eras_text)
+        eras_text = build_eras_context(
+            user, eras, current_chapter_num=current_chapter_num
+        )
+        if eras_text:
+            prompt_parts.append(eras_text)
 
-    # Sparse Top-6 directed relationships
+    # Sparse directed relationships (top 2 on replies, top 6 on standalone)
     target_authors: list[str] = []
     if target_node is not None:
         target_authors.append(target_node.author_id)
     if quoted_node is not None:
         target_authors.append(quoted_node.author_id)
     rel_text = build_relationships_context(
-        relationships, handle_by_id, target_author_ids=target_authors
+        relationships,
+        handle_by_id,
+        target_author_ids=target_authors,
+        max_items=2 if is_reply_turn else 6,
     )
     if rel_text:
         prompt_parts.append(rel_text)
@@ -957,12 +1065,13 @@ def build_agent_prompt(
         project.id,
         user.id,
         current_tick_id=current_tick_id,
-        intra_tick_nodes=intra_tick_own_nodes,
+        intra_tick_nodes=intra_tick_own_nodes[-1:] if is_reply_turn else intra_tick_own_nodes,
+        cross_tick_limit=1 if is_reply_turn else 3,
     )
     if self_mem:
         prompt_parts.append(self_mem)
 
-    # Wave 1a snippets strictly for caught_up users
+    # Wave 1a / staggered snippets strictly for caught_up users
     if wave_1a_snippets and can_receive_wave_1a_snippets(user):
         snippet_lines = [
             f'  - ({n.node_type}) "{_truncate_snippet(mask_node_body(n), 140)}"'
@@ -989,10 +1098,13 @@ def build_agent_prompt(
             target_node,
             cartridge,
             author_roles_by_id=author_roles_by_id,
+            compact=is_reply_turn,
         )
         prompt_parts.append(thread_ctx)
         prompt_parts.append(
-            "Respond strictly to the target peer's claim or tone above rather than re-summarizing or reviewing the whole chapter."
+            "Respond directly to what the target author just said (agree, push back, joke, or follow up). "
+            "Do NOT repeat or parrot their opening phrase, do NOT shoehorn unrelated real-world job trivia, "
+            "and do NOT re-summarize the whole chapter."
         )
     elif quoted_node is not None:
         origin_note = (
