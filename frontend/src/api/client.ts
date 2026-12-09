@@ -329,6 +329,8 @@ export interface UserRelationship {
   last_sim_day: number;
 }
 
+export type CrowdDensity = "compact" | "standard" | "bustling";
+
 export interface SettingsResponse {
   cache_story_model: string;
   discourse_model: string;
@@ -337,6 +339,7 @@ export interface SettingsResponse {
   story_cache_ttl_minutes: number;
   gemini_discourse_thinking_budget: number | null;
   gemini_structured_thinking_budget: number | null;
+  crowd_density: CrowdDensity;
   openai_base_url: string;
   has_gemini_key: boolean;
   has_openai_key: boolean;
@@ -350,6 +353,7 @@ export interface UpdateSettingsInput {
   story_cache_ttl_minutes?: number;
   gemini_discourse_thinking_budget?: number | null;
   gemini_structured_thinking_budget?: number | null;
+  crowd_density?: CrowdDensity;
   openai_base_url?: string;
   gemini_api_key?: string;
   openai_api_key?: string;

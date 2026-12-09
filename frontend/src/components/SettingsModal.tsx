@@ -3,6 +3,7 @@ import { Check, KeyRound, Settings, X } from "lucide-react";
 import {
   fetchSettings,
   updateSettings,
+  type CrowdDensity,
   type SettingsResponse,
   type UpdateSettingsInput,
 } from "../api/client";
@@ -25,6 +26,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
   const [cacheTtlMinutes, setCacheTtlMinutes] = useState("20");
   const [discourseThinking, setDiscourseThinking] = useState("0");
   const [structuredThinking, setStructuredThinking] = useState("");
+  const [crowdDensity, setCrowdDensity] = useState<CrowdDensity>("standard");
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState("");
   const [hasGeminiKey, setHasGeminiKey] = useState(false);
   const [hasOpenaiKey, setHasOpenaiKey] = useState(false);
@@ -47,6 +49,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
         ? String(s.gemini_structured_thinking_budget)
         : ""
     );
+    setCrowdDensity(s.crowd_density ?? "standard");
     setOpenaiBaseUrl(s.openai_base_url);
     setHasGeminiKey(s.has_gemini_key);
     setHasOpenaiKey(s.has_openai_key);
@@ -95,6 +98,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
           discourseThinking.trim() === "" ? null : Math.max(0, Number(discourseThinking)),
         gemini_structured_thinking_budget:
           structuredThinking.trim() === "" ? null : Math.max(0, Number(structuredThinking)),
+        crowd_density: crowdDensity,
         openai_base_url: openaiBaseUrl.trim(),
       };
       if (geminiApiKey.trim()) {
@@ -235,6 +239,21 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                     placeholder="Blank = model default"
                     className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
                   />
+                </label>
+
+                <label className="col-span-2 block">
+                  <span className="text-slate-300">
+                    Crowd Density (Batched Background Replies)
+                  </span>
+                  <select
+                    value={crowdDensity}
+                    onChange={(e) => setCrowdDensity(e.target.value as CrowdDensity)}
+                    className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="compact">Compact — Single-agent only</option>
+                    <option value="standard">Standard — Balanced batched crowd</option>
+                    <option value="bustling">Bustling — High-volume crowd</option>
+                  </select>
                 </label>
               </div>
 
