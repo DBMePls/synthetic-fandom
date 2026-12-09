@@ -63,6 +63,8 @@ class CheckpointBudgetError(RuntimeError):
     """Raised when a tick attempts to warm more than one distinct checkpoint bucket K."""
 
 
+CrowdDensity = Literal["compact", "standard", "bustling"]
+
 PERSISTED_SETTING_FIELDS: tuple[str, ...] = (
     "cache_story_model",
     "discourse_model",
@@ -71,6 +73,7 @@ PERSISTED_SETTING_FIELDS: tuple[str, ...] = (
     "story_cache_ttl_minutes",
     "gemini_discourse_thinking_budget",
     "gemini_structured_thinking_budget",
+    "crowd_density",
     "openai_base_url",
     "gemini_api_key",
     "openai_api_key",
@@ -122,6 +125,7 @@ class LLMRouterConfig(BaseModel):
     gemini_safety_threshold: str = "BLOCK_NONE"
     gemini_discourse_thinking_budget: int | None = Field(default=0, ge=0)
     gemini_structured_thinking_budget: int | None = Field(default=None, ge=0)
+    crowd_density: CrowdDensity = "standard"
     max_concurrency: int = Field(default=8, ge=1)
     max_retries: int = Field(default=2, ge=0)
     retry_base_delay_seconds: float = Field(default=0.5, ge=0.0)
@@ -172,6 +176,12 @@ class LLMRouterConfig(BaseModel):
             gemini_structured_thinking_budget=_optional_int_env(
                 "GEMINI_STRUCTURED_THINKING_BUDGET", None
             ),
+            crowd_density=(
+                raw_cd
+                if (raw_cd := os.environ.get("CROWD_DENSITY", "standard").strip().lower())
+                in ("compact", "standard", "bustling")
+                else "standard"
+            ),  # type: ignore[arg-type]
             max_concurrency=_int_env("LLM_MAX_CONCURRENCY", 8),
         )
 

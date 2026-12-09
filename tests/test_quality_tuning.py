@@ -745,17 +745,31 @@ def test_long_horizon_universal_fixes_unit_coverage(tmp_path: Path) -> None:
         u1, current_chapter_num=2, wave_stage="wave_1b", full_story_cache=None,
         checkpoint_cache=None, checkpoint_k=None, latest_chapter=None, project=proj, force_detached=True,
     )
-    reg = compute_momentary_register(u1, cart_pw, rng=random.Random(1))
-    bp = build_agent_prompt(
+    reg_media_on = compute_momentary_register(u1, cart_pw, node_type="post", rng=random.Random(1))
+    reg_media_on.attach_media = True
+    bp_on = build_agent_prompt(
         db=db, project=proj, user=u1, cartridge=cart_pw, space=pw_space, node_type="post",
         wave_stage="wave_1b", current_chapter_num=2, current_sim_day=2, current_tick_id=tick.id,
-        zeitgeist=ZeitgeistState(), story_access=access, register=reg,
+        zeitgeist=ZeitgeistState(), story_access=access, register=reg_media_on,
     )
     gen_node = asyncio.run(
-        generate_single_node(router_m, bp, tick_id=tick.id, stage="wave_1b", sim_day=2, sim_timestamp="Day 0002 10:00")
+        generate_single_node(router_m, bp_on, tick_id=tick.id, stage="wave_1b", sim_day=2, sim_timestamp="Day 0002 10:00")
     )
     assert gen_node is not None
     assert gen_node.payload.media_desc == "A scribbled napkin diagram with red arrows."
+
+    reg_media_off = compute_momentary_register(u1, cart_pw, node_type="post", rng=random.Random(1))
+    reg_media_off.attach_media = False
+    bp_off = build_agent_prompt(
+        db=db, project=proj, user=u1, cartridge=cart_pw, space=pw_space, node_type="post",
+        wave_stage="wave_1b", current_chapter_num=2, current_sim_day=2, current_tick_id=tick.id,
+        zeitgeist=ZeitgeistState(), story_access=access, register=reg_media_off,
+    )
+    gen_node_off = asyncio.run(
+        generate_single_node(router_m, bp_off, tick_id=tick.id, stage="wave_1b", sim_day=2, sim_timestamp="Day 0002 10:05")
+    )
+    assert gen_node_off is not None
+    assert gen_node_off.payload.media_desc is None
 
 
 def test_spawner_prompt_anonymous_handles_and_no_formal_punctuation(tmp_path: Path) -> None:
@@ -1012,3 +1026,227 @@ def test_audit_quality_dead_internet_checks(tmp_path: Path) -> None:
     )
     db_bad.insert_content_nodes([bad_post])
     assert audit_quality(bad_db_path, p_bad.id) == 1
+
+
+def test_standout_cross_platform_filter_and_low_rate() -> None:
+    from backend.core.engine import _is_standout_cross_platform_candidate
+
+    base = ContentNode(
+        id="n1", project_id="p1", platform_id="veddit", space_id="veddit:v/s",
+        parent_id=None, root_id="n1", node_type="thread", author_id="u1", tick_id="t1",
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(title="T", body="B", tags=["x"]),
+        metrics=ContentNodeMetrics(likes=2, replies_count=0), status="active",
+    )
+    assert _is_standout_cross_platform_candidate(base, median_engagement=4.0) is False
+    assert _is_standout_cross_platform_candidate(
+        base.model_copy(update={"status": "locked"}), median_engagement=10.0
+    ) is True
+    assert _is_standout_cross_platform_candidate(
+        base.model_copy(update={"metrics": ContentNodeMetrics(likes=1, replies_count=5)}),
+        median_engagement=10.0,
+    ) is True
+    assert _is_standout_cross_platform_candidate(
+        base.model_copy(update={"metrics": ContentNodeMetrics(likes=15, replies_count=3)}),
+        median_engagement=4.0,
+    ) is True
+    assert _is_standout_cross_platform_candidate(
+        base.model_copy(update={"status": "removed", "metrics": ContentNodeMetrics(likes=99)}),
+        median_engagement=2.0,
+    ) is False
+    assert _is_standout_cross_platform_candidate(
+        base.model_copy(
+            update={
+                "payload": ContentNodePayload(title="Mega", body="B", is_megathread=True),
+                "metrics": ContentNodeMetrics(likes=99),
+            }
+        ),
+        median_engagement=2.0,
+    ) is False
+
+
+def test_visibility_and_chapter_scaled_fanwork_rarity() -> None:
+    from backend.agents.generator import sample_node_type_for_wave
+
+    cart_pw = get_registry().get("pwitter")
+    plain = _make_user("p1", "u1", "plain_1", active_spaces=["pwitter:global"])
+    rng = random.Random(55)
+    n = 1000
+    obs_ch1 = sum(
+        1
+        for _ in range(n)
+        if sample_node_type_for_wave(plain, cart_pw, "wave_1b", visibility=0.08, chapter_num=1, rng=rng)
+        == "fanwork"
+    )
+    niche_ch1 = sum(
+        1
+        for _ in range(n)
+        if sample_node_type_for_wave(plain, cart_pw, "wave_1b", visibility=0.22, chapter_num=1, rng=rng)
+        == "fanwork"
+    )
+    breakout_ch5 = sum(
+        1
+        for _ in range(n)
+        if sample_node_type_for_wave(plain, cart_pw, "wave_1b", visibility=0.75, chapter_num=5, rng=rng)
+        == "fanwork"
+    )
+    assert obs_ch1 / n <= 0.03
+    assert niche_ch1 / n <= 0.03
+    assert breakout_ch5 / n >= 0.08
+    assert breakout_ch5 > niche_ch1 * 4
+
+
+def test_python_rolled_attach_media_rates_and_strict_enforcement() -> None:
+    from backend.agents.broker import roll_attach_media
+
+    cart_pw = get_registry().get("pwitter")
+    cart_vd = get_registry().get("veddit")
+    rng = random.Random(77)
+    n = 1000
+
+    assert all(roll_attach_media("fanwork", cart_pw, "personal_gut_reaction", rng=rng) for _ in range(50))
+    pw_rate = sum(1 for _ in range(n) if roll_attach_media("post", cart_pw, "personal_gut_reaction", rng=rng)) / n
+    vd_rate = sum(1 for _ in range(n) if roll_attach_media("reply", cart_vd, "personal_gut_reaction", rng=rng)) / n
+    meme_rate = sum(1 for _ in range(n) if roll_attach_media("post", cart_pw, "community_and_meme_play", rng=rng)) / n
+
+    assert 0.10 <= pw_rate <= 0.19
+    assert 0.04 <= vd_rate <= 0.11
+    assert 0.22 <= meme_rate <= 0.34
+
+
+def test_hybrid_batched_crowd_density_knowledge_walls_and_prior_tick(tmp_path: Path) -> None:
+    from backend.agents.broker import build_crowd_batch_prompt
+    from backend.agents.generator import generate_crowd_batch_nodes
+
+    class _CountingMockAdapter(_FullEngineMockAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.crowd_calls = 0
+
+        async def generate(self, **kwargs: Any) -> ProviderResponse:
+            rm = kwargs.get("response_model")
+            if rm is not None and rm.__name__ == "_CrowdBatchOutput":
+                self.crowd_calls += 1
+            return await super().generate(**kwargs)
+
+    # 1. compact -> 0 crowd calls
+    db_c = Database(tmp_path / "compact.db")
+    db_c.init_schema()
+    p_c = db_c.create_project("Compact Story", "original", "niche")
+    ad_c = _CountingMockAdapter()
+    r_c = LLMRouter(
+        LLMRouterConfig(crowd_density="compact", min_explicit_cache_tokens=1000, retry_base_delay_seconds=0.0),
+        gemini_adapter=ad_c,
+    )
+    eng_c = SimulationEngine(db_c, r_c, rng=random.Random(10))
+    asyncio.run(eng_c.run_chapter_drop(p_c.id, title="Ch 1", raw_text="Chapter one prose."))
+    assert ad_c.crowd_calls == 0
+
+    # 2. bustling on mid project with 40 users across Ch 1 + Ch 2
+    db_b = Database(tmp_path / "bustling.db")
+    db_b.init_schema()
+    p_b = db_b.create_project("Bustling Story", "original", "mid")
+    spaces_b = db_b.list_spaces(p_b.id)
+    sp_ids = [s.space_id for s in spaces_b]
+    seed_u = [
+        _make_user(p_b.id, f"bu_{i}", f"buser_{i}", last_chapter_read=1, active_spaces=sp_ids)
+        for i in range(40)
+    ]
+    db_b.insert_users(seed_u)
+    ad_b = _CountingMockAdapter()
+    r_b = LLMRouter(
+        LLMRouterConfig(
+            crowd_density="bustling",
+            max_cached_calls_per_tick=45,
+            min_explicit_cache_tokens=1000,
+            retry_base_delay_seconds=0.0,
+        ),
+        gemini_adapter=ad_b,
+    )
+    eng_b = SimulationEngine(db_b, r_b, rng=random.Random(20))
+    t1 = asyncio.run(eng_b.run_chapter_drop(p_b.id, title="Ch 1", raw_text="Chapter one prose."))
+    assert 1 <= ad_b.crowd_calls <= 5
+
+    # Lock one Ch 1 root and leave a Ch 1 fanwork active so Ch 2 prior-tick crowd must respect status
+    vd_sp = next(s for s in spaces_b if s.platform_id == "veddit")
+    locked_root = ContentNode(
+        id="locked_ch1", project_id=p_b.id, platform_id="veddit", space_id=vd_sp.space_id,
+        parent_id=None, root_id="locked_ch1", node_type="thread", author_id="bu_0", tick_id=t1.id,
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(title="Locked", body="Locked thread", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=500), status="locked",
+    )
+    fw_ch1 = ContentNode(
+        id="fw_ch1", project_id=p_b.id, platform_id="veddit", space_id=vd_sp.space_id,
+        parent_id=None, root_id="fw_ch1", node_type="fanwork", author_id="bu_1", tick_id=t1.id,
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:05",
+        payload=ContentNodePayload(title="Fanart", body="Drew the harbor", media_desc="Ink sketch", tags=["art"]),
+        metrics=ContentNodeMetrics(likes=120), status="active",
+    )
+    db_b.insert_content_nodes([locked_root, fw_ch1])
+
+    crowd_before_ch2 = ad_b.crowd_calls
+    t2 = asyncio.run(eng_b.run_chapter_drop(p_b.id, title="Ch 2", raw_text="Chapter two prose."))
+    ch2_crowd_calls = ad_b.crowd_calls - crowd_before_ch2
+    assert 2 <= ch2_crowd_calls <= 5
+
+    t2_nodes = db_b.list_content_nodes(p_b.id, tick_id=t2.id)
+    mega_t2 = next(n for n in t2_nodes if n.payload.is_megathread)
+    mega_replies = [n for n in t2_nodes if n.root_id == mega_t2.id and n.id != mega_t2.id]
+    assert len(mega_replies) >= 18
+    # Locked prior-tick root must receive 0 replies
+    assert not any(n.root_id == "locked_ch1" for n in t2_nodes)
+
+    # 3. Direct unit check: hallucinated author_id rejected & disallowed media_desc stripped
+    class _HallucinatingCrowdAdapter:
+        async def generate(self, **kwargs: Any) -> ProviderResponse:
+            return ProviderResponse(
+                text=json.dumps(
+                    {
+                        "replies": [
+                            {"author_id": "bu_0", "body": "Valid reply", "media_desc": "Should be stripped", "tags": ["a"]},
+                            {"author_id": "bu_0", "body": "Duplicate author", "media_desc": None, "tags": ["a"]},
+                            {"author_id": "ghost_999", "body": "Hallucinated user", "media_desc": None, "tags": ["a"]},
+                        ]
+                    }
+                )
+            )
+
+        async def count_tokens(self, **kwargs: Any) -> int:
+            return 100
+
+        async def create_cache(self, **kwargs: Any) -> tuple[str, int]:
+            return "c1", 100
+
+        async def delete_cache(self, cache_id: str) -> None:
+            return None
+
+    spec = build_crowd_batch_prompt(
+        db=db_b,
+        project=p_b,
+        target_node=fw_ch1,
+        root_node=fw_ch1,
+        cartridge=get_registry().get("veddit"),
+        space=vd_sp,
+        users=[seed_u[0], seed_u[1]],
+        cache_handle=None,
+        allow_discourse_model=True,
+        zeitgeist=ZeitgeistState(),
+        current_chapter_num=2,
+        rng=random.Random(1),
+    )
+    spec.attach_media_by_user["bu_0"] = False
+    r_hal = LLMRouter(LLMRouterConfig(), gemini_adapter=_HallucinatingCrowdAdapter())
+    out = asyncio.run(
+        generate_crowd_batch_nodes(
+            r_hal,
+            [spec],
+            tick_id=t2.id,
+            stage="wave_2b",
+            sim_day=2,
+            timestamps_by_batch=[["Day 0002 12:00", "Day 0002 12:02"]],
+        )
+    )
+    assert len(out) == 1
+    assert out[0].author_id == "bu_0"
+    assert out[0].payload.media_desc is None

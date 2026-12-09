@@ -12,7 +12,9 @@ from typing import Any
 from backend.agents.aftermath import run_aftermath
 from backend.agents.broker import (
     BrokeredPrompt,
+    CrowdBatchSpec,
     build_agent_prompt,
+    build_crowd_batch_prompt,
     can_participate_in_chapter_megathread,
     can_receive_wave_1a_snippets,
     compute_momentary_register,
@@ -21,7 +23,11 @@ from backend.agents.broker import (
     resolve_story_access,
     select_feed_candidates,
 )
-from backend.agents.generator import generate_wave_nodes, sample_node_type_for_wave
+from backend.agents.generator import (
+    generate_crowd_batch_nodes,
+    generate_wave_nodes,
+    sample_node_type_for_wave,
+)
 from backend.agents.llm_router import LLMRouter, StoryCacheHandle, TickUsageTracker
 from backend.agents.spawner import spawn_user_cohort
 from backend.core.db import Database
@@ -283,6 +289,28 @@ def _schedule_time_skip_reply(
 
     used_slots.add((day, minute))
     return day, minute, _format_sim_timestamp(day, minute)
+
+
+def _is_standout_cross_platform_candidate(
+    node: ContentNode, median_engagement: float
+) -> bool:
+    """Return True only for standout locked, ratioed, or high-engagement posts."""
+    if node.payload.is_megathread or node.node_type == "mod_notice" or node.status == "removed":
+        return False
+    if node.status == "locked":
+        return True
+    m = node.metrics
+    engagement = (
+        m.likes
+        + m.replies_count * 2
+        + (m.quotes_count or 0) * 2
+        + (m.reposts or 0)
+    )
+    is_ratioed = (
+        m.replies_count >= 2
+        and (m.replies_count + (m.quotes_count or 0)) > max(2, m.likes)
+    ) or ((m.dislikes or 0) >= max(2, m.likes))
+    return is_ratioed or engagement >= max(6.0, median_engagement * 1.5)
 
 
 class SimulationEngine:
@@ -1079,11 +1107,20 @@ class SimulationEngine:
                                 target_node = mega_node
                             else:
                                 ntype = sample_node_type_for_wave(
-                                    u, cart, "wave_1a", rng=self.rng
+                                    u,
+                                    cart,
+                                    "wave_1a",
+                                    visibility=project.dynamics.visibility,
+                                    chapter_num=max(1, chapter_num),
+                                    rng=self.rng,
                                 )
                                 target_node = None
                             reg = compute_momentary_register(
-                                u, cart, is_reply=(ntype == "reply"), rng=self.rng
+                                u,
+                                cart,
+                                is_reply=(ntype == "reply"),
+                                node_type=ntype,
+                                rng=self.rng,
                             )
                             w1a_prompts.append(
                                 build_agent_prompt(
@@ -1179,11 +1216,20 @@ class SimulationEngine:
                             target_node = mega_node
                         else:
                             ntype = sample_node_type_for_wave(
-                                u, cart, "wave_1b", rng=self.rng
+                                u,
+                                cart,
+                                "wave_1b",
+                                visibility=project.dynamics.visibility,
+                                chapter_num=max(1, chapter_num),
+                                rng=self.rng,
                             )
                             target_node = None
                         reg = compute_momentary_register(
-                            u, cart, is_reply=(ntype == "reply"), rng=self.rng
+                            u,
+                            cart,
+                            is_reply=(ntype == "reply"),
+                            node_type=ntype,
+                            rng=self.rng,
                         )
                         snippets = (
                             [n for n in w1a_existing if n.space_id == sp.space_id][:5]
@@ -1289,6 +1335,8 @@ class SimulationEngine:
                             cart,
                             "wave_2a",
                             allowed_override=interactive_types,
+                            visibility=project.dynamics.visibility,
+                            chapter_num=max(1, chapter_num),
                             rng=self.rng,
                         )
                         action: Any = "quote" if ntype == "quote" else "reply"
@@ -1342,7 +1390,7 @@ class SimulationEngine:
                             rng=self.rng,
                         )
                         reg = compute_momentary_register(
-                            u, cart, is_reply=True, rng=self.rng
+                            u, cart, is_reply=True, node_type=ntype, rng=self.rng
                         )
                         own_intra = [n for n in tick_nodes if n.author_id == u.id]
                         w2a_prompts.append(
@@ -1475,10 +1523,6 @@ class SimulationEngine:
                             is_personal_subchain=True,
                             rng=self.rng,
                         )
-                        reg = compute_momentary_register(
-                            orig_author, cart, is_reply=True, rng=self.rng
-                        )
-                        own_intra = [n for n in tick_nodes if n.author_id == orig_author.id]
                         interactive_2b: list[NodeType] = [
                             nt
                             for nt in cart.allowed_node_types
@@ -1489,8 +1533,18 @@ class SimulationEngine:
                             cart,
                             "wave_2b",
                             allowed_override=interactive_2b or None,
+                            visibility=project.dynamics.visibility,
+                            chapter_num=max(1, chapter_num),
                             rng=self.rng,
                         )
+                        reg = compute_momentary_register(
+                            orig_author,
+                            cart,
+                            is_reply=True,
+                            node_type=w2b_type,
+                            rng=self.rng,
+                        )
+                        own_intra = [n for n in tick_nodes if n.author_id == orig_author.id]
                         w2b_prompts.append(
                             build_agent_prompt(
                                 db=self.db,
@@ -1583,10 +1637,6 @@ class SimulationEngine:
                                 thread_friction=tf,
                                 rng=self.rng,
                             )
-                            reg = compute_momentary_register(
-                                u, cart, is_reply=True, rng=self.rng
-                            )
-                            own_intra = [n for n in tick_nodes if n.author_id == u.id]
                             interactive_b: list[NodeType] = [
                                 nt
                                 for nt in cart.allowed_node_types
@@ -1597,8 +1647,18 @@ class SimulationEngine:
                                 cart,
                                 "wave_2b",
                                 allowed_override=interactive_b or None,
+                                visibility=project.dynamics.visibility,
+                                chapter_num=max(1, chapter_num),
                                 rng=self.rng,
                             )
+                            reg = compute_momentary_register(
+                                u,
+                                cart,
+                                is_reply=True,
+                                node_type=w2b_type,
+                                rng=self.rng,
+                            )
+                            own_intra = [n for n in tick_nodes if n.author_id == u.id]
                             w2b_prompts.append(
                                 build_agent_prompt(
                                     db=self.db,
@@ -1717,6 +1777,7 @@ class SimulationEngine:
                                 cart,
                                 has_active_memes=has_memes,
                                 is_reply=True,
+                                node_type="reply",
                                 rng=self.rng,
                             )
                             own_intra = [n for n in r2_tick_nodes if n.author_id == ret_author.id]
@@ -1800,6 +1861,7 @@ class SimulationEngine:
                                     cart,
                                     has_active_memes=has_memes,
                                     is_reply=True,
+                                    node_type="reply",
                                     rng=self.rng,
                                 )
                                 own_intra = [n for n in r2_tick_nodes if n.author_id == u.id]
@@ -1848,7 +1910,361 @@ class SimulationEngine:
                                 allow_detached_overflow=True,
                             )
 
-                    w2b_nodes = [*w2b_r1_nodes, *w2b_r2_nodes]
+                    # 7d. Hybrid Batched Background Crowd (1 call per 4-6 brief/fragment replies)
+                    crowd_nodes: list[ContentNode] = []
+                    density = self.router.config.crowd_density
+                    if density != "compact" and active_sim_users:
+                        vis_now = project.dynamics.visibility
+                        if density == "bustling":
+                            max_batches = (
+                                1 if (vis_now < 0.14 and len(active_sim_users) < 12) else 5
+                            )
+                            batch_size = 6
+                        else:
+                            if vis_now < 0.14 and len(active_sim_users) < 12:
+                                max_batches = 0
+                            elif vis_now < 0.40:
+                                max_batches = 3
+                            else:
+                                max_batches = 4
+                            batch_size = 5
+
+                        if max_batches > 0:
+                            all_proj_nodes = self.db.list_content_nodes(project.id)
+                            all_proj_by_id = {n.id: n for n in all_proj_nodes}
+                            for n_extra in (*w2b_r1_nodes, *w2b_r2_nodes):
+                                all_proj_by_id[n_extra.id] = n_extra
+                            all_with_w2b = list(all_proj_by_id.values())
+
+                            thread_authors_by_root: dict[str, set[str]] = defaultdict(set)
+                            root_reply_counts: Counter[str] = Counter()
+                            for n_item in all_with_w2b:
+                                thread_authors_by_root[n_item.root_id].add(n_item.author_id)
+                                if n_item.parent_id is not None:
+                                    root_reply_counts[n_item.root_id] += 1
+
+                            crowd_author_counts: Counter[str] = Counter()
+                            crowd_specs: list[CrowdBatchSpec] = []
+                            cached_remaining = max(
+                                0,
+                                self.router.config.max_cached_calls_per_tick
+                                - tracker.cached_calls_used,
+                            )
+                            author_roles_map = {
+                                u.id: u.account_role for u in all_users_for_handles
+                            }
+                            w2b_extra_map = {
+                                n.id: n for n in (*w2b_r1_nodes, *w2b_r2_nodes)
+                            }
+                            tick_ch_map_crowd = {
+                                t.id: t.chapter_num
+                                for t in self.db.list_ticks(project.id)
+                            }
+                            tick_type_map_crowd = {
+                                t.id: t.tick_type
+                                for t in self.db.list_ticks(project.id)
+                            }
+
+                            def _pick_crowd_users(
+                                pool: list[User], target_root_id: str, k: int
+                            ) -> list[User]:
+                                already_in_thread = thread_authors_by_root[target_root_id]
+                                base_elig = [
+                                    u
+                                    for u in pool
+                                    if u.id not in already_in_thread
+                                    and crowd_author_counts[u.id] == 0
+                                ]
+                                under_cap = [
+                                    u
+                                    for u in base_elig
+                                    if prior_tick_counts[u.id]
+                                    + w2b_author_counts[u.id]
+                                    < per_tick_cap
+                                ]
+                                under_cap.sort(
+                                    key=lambda u: (
+                                        prior_tick_counts[u.id] + w2b_author_counts[u.id],
+                                        self.rng.random(),
+                                    )
+                                )
+                                picked = under_cap[:k]
+                                if len(picked) < k and density == "bustling":
+                                    picked_ids = {u.id for u in picked}
+                                    fallback = [
+                                        u
+                                        for u in base_elig
+                                        if u.id not in picked_ids
+                                        and prior_tick_counts[u.id]
+                                        + w2b_author_counts[u.id]
+                                        <= per_tick_cap
+                                    ]
+                                    fallback.sort(
+                                        key=lambda u: (
+                                            prior_tick_counts[u.id]
+                                            + w2b_author_counts[u.id],
+                                            self.rng.random(),
+                                        )
+                                    )
+                                    picked.extend(fallback[: k - len(picked)])
+                                return picked
+
+                            def _add_crowd_spec(
+                                target: ContentNode,
+                                users_chosen: list[User],
+                                cache_h: StoryCacheHandle | None,
+                                allow_disc: bool,
+                            ) -> bool:
+                                nonlocal cached_remaining
+                                if len(users_chosen) < 2:
+                                    return False
+                                if cache_h is not None and cached_remaining <= 0:
+                                    return False
+                                sp_c = spaces_by_id.get(target.space_id)
+                                if sp_c is None:
+                                    return False
+                                cart_c = cartridges[target.platform_id]
+                                root_c = all_proj_by_id.get(target.root_id, target)
+                                if target.status != "active" or root_c.status != "active":
+                                    return False
+                                spec = build_crowd_batch_prompt(
+                                    db=self.db,
+                                    project=project,
+                                    target_node=target,
+                                    root_node=root_c,
+                                    cartridge=cart_c,
+                                    space=sp_c,
+                                    users=users_chosen,
+                                    cache_handle=cache_h,
+                                    allow_discourse_model=allow_disc,
+                                    zeitgeist=zeitgeist,
+                                    current_chapter_num=chapter_num,
+                                    overused_openers=openers_w2,
+                                    author_roles_by_id=author_roles_map,
+                                    extra_nodes_by_id=w2b_extra_map,
+                                    rng=self.rng,
+                                )
+                                crowd_specs.append(spec)
+                                if cache_h is not None:
+                                    cached_remaining -= 1
+                                for u_c in users_chosen:
+                                    crowd_author_counts[u_c.id] += 1
+                                    thread_authors_by_root[target.root_id].add(u_c.id)
+                                return True
+
+                            # Bucket 1: Active chapter megathreads (strictly caught_up + full_cache)
+                            mega_targets = [
+                                m
+                                for m in mega_by_space.values()
+                                if m.status == "active"
+                            ]
+                            mega_batch_cap = (
+                                3
+                                if density == "bustling"
+                                else (2 if vis_now >= 0.20 else 1)
+                            )
+                            mega_batches_added = 0
+                            for mega_t in mega_targets:
+                                while (
+                                    mega_batches_added < mega_batch_cap
+                                    and len(crowd_specs) < max_batches
+                                ):
+                                    cu_space_pool = [
+                                        u
+                                        for u in active_sim_users
+                                        if mega_t.space_id in u.active_spaces
+                                        and can_participate_in_chapter_megathread(u)
+                                    ]
+                                    chosen_m = _pick_crowd_users(
+                                        cu_space_pool, mega_t.root_id, batch_size
+                                    )
+                                    if not _add_crowd_spec(
+                                        mega_t,
+                                        chosen_m,
+                                        full_cache,
+                                        full_cache is None,
+                                    ):
+                                        break
+                                    mega_batches_added += 1
+
+                            # Bucket 3 (optional ~10-15% trickle): Prior-tick active posts/fanworks
+                            prior_chance = 0.75 if density == "bustling" else 0.45
+                            if (
+                                chapter_num > 1
+                                and len(crowd_specs) < max_batches
+                                and self.rng.random() < prior_chance
+                            ):
+                                prior_roots = [
+                                    n
+                                    for n in all_proj_nodes
+                                    if n.tick_id != tick.id
+                                    and n.parent_id is None
+                                    and not n.payload.is_megathread
+                                    and n.node_type != "mod_notice"
+                                    and n.status == "active"
+                                    and all_proj_by_id.get(n.root_id, n).status == "active"
+                                ]
+                                prior_roots.sort(
+                                    key=lambda n: (
+                                        1 if n.node_type == "fanwork" else 0,
+                                        n.metrics.likes + n.metrics.replies_count * 2,
+                                    ),
+                                    reverse=True,
+                                )
+                                for p_target in prior_roots[:4]:
+                                    t_ch = tick_ch_map_crowd.get(p_target.tick_id)
+                                    t_type = tick_type_map_crowd.get(p_target.tick_id, "")
+                                    # Try same-tier behind==K users first
+                                    added_prior = False
+                                    if (
+                                        checkpoint_k is not None
+                                        and (t_ch is None or t_ch <= checkpoint_k)
+                                    ):
+                                        bh_k_pool = [
+                                            u
+                                            for u in active_sim_users
+                                            if p_target.space_id in u.active_spaces
+                                            and u.reading_state is not None
+                                            and u.reading_state.status == "behind"
+                                            and u.reading_state.last_chapter_read == checkpoint_k
+                                        ]
+                                        chosen_bh = _pick_crowd_users(
+                                            bh_k_pool, p_target.root_id, min(4, batch_size)
+                                        )
+                                        if _add_crowd_spec(
+                                            p_target,
+                                            chosen_bh,
+                                            cp_cache,
+                                            cp_cache is None,
+                                        ):
+                                            added_prior = True
+                                    if not added_prior:
+                                        det_pool = [
+                                            u
+                                            for u in active_sim_users
+                                            if p_target.space_id in u.active_spaces
+                                            and u.reading_state is not None
+                                            and (
+                                                u.reading_state.status == "osmosis_only"
+                                                or (
+                                                    u.reading_state.status
+                                                    in ("dropped_lurking", "behind")
+                                                    and (
+                                                        t_ch is None
+                                                        or u.reading_state.last_chapter_read
+                                                        >= t_ch
+                                                    )
+                                                )
+                                            )
+                                        ]
+                                        chosen_det = _pick_crowd_users(
+                                            det_pool, p_target.root_id, min(4, batch_size)
+                                        )
+                                        if _add_crowd_spec(p_target, chosen_det, None, True):
+                                            added_prior = True
+                                    if (
+                                        not added_prior
+                                        and (
+                                            p_target.node_type == "fanwork"
+                                            or t_type == "time_skip"
+                                        )
+                                    ):
+                                        cu_prior_pool = [
+                                            u
+                                            for u in active_sim_users
+                                            if p_target.space_id in u.active_spaces
+                                            and can_participate_in_chapter_megathread(u)
+                                        ]
+                                        chosen_cup = _pick_crowd_users(
+                                            cu_prior_pool,
+                                            p_target.root_id,
+                                            min(4, batch_size),
+                                        )
+                                        if _add_crowd_spec(
+                                            p_target,
+                                            chosen_cup,
+                                            full_cache,
+                                            full_cache is None,
+                                        ):
+                                            added_prior = True
+                                    if added_prior:
+                                        break
+
+                            # Bucket 2: Quieter current-tick standalone roots across distinct platforms
+                            if len(crowd_specs) < max_batches:
+                                quiet_roots = [
+                                    n
+                                    for n in tick_nodes
+                                    if n.parent_id is None
+                                    and not n.payload.is_megathread
+                                    and n.node_type != "mod_notice"
+                                    and n.status == "active"
+                                ]
+                                quiet_roots.sort(
+                                    key=lambda n: (
+                                        root_reply_counts[n.root_id],
+                                        n.metrics.likes,
+                                    )
+                                )
+                                used_plats: set[str] = set()
+                                ordered_quiet = [
+                                    n
+                                    for n in quiet_roots
+                                    if not (n.platform_id in used_plats)
+                                    and not used_plats.add(n.platform_id)  # type: ignore[func-returns-value]
+                                ]
+                                ordered_quiet.extend(
+                                    n for n in quiet_roots if n not in ordered_quiet
+                                )
+                                for q_target in ordered_quiet:
+                                    if len(crowd_specs) >= max_batches:
+                                        break
+                                    cu_q_pool = [
+                                        u
+                                        for u in active_sim_users
+                                        if q_target.space_id in u.active_spaces
+                                        and can_participate_in_chapter_megathread(u)
+                                    ]
+                                    chosen_q = _pick_crowd_users(
+                                        cu_q_pool, q_target.root_id, min(5, batch_size)
+                                    )
+                                    _add_crowd_spec(
+                                        q_target,
+                                        chosen_q,
+                                        full_cache,
+                                        full_cache is None,
+                                    )
+
+                            if crowd_specs:
+                                last_w2b_min = (
+                                    _parse_minute_for_day(all_w2b_ts[-1], w2b_day)
+                                    if all_w2b_ts
+                                    else 11 * 60 + 30
+                                ) or (11 * 60 + 30)
+                                cur_min = min(1420, last_w2b_min + 2)
+                                ts_by_batch: list[list[str]] = []
+                                for sp_item in crowd_specs:
+                                    b_ts: list[str] = []
+                                    for _ in sp_item.users:
+                                        b_ts.append(
+                                            _format_sim_timestamp(
+                                                w2b_day, min(1439, cur_min)
+                                            )
+                                        )
+                                        cur_min = min(1439, cur_min + self.rng.randint(1, 3))
+                                    ts_by_batch.append(b_ts)
+                                crowd_nodes = await generate_crowd_batch_nodes(
+                                    self.router,
+                                    crowd_specs,
+                                    tick_id=tick.id,
+                                    stage="wave_2b",
+                                    sim_day=w2b_day,
+                                    timestamps_by_batch=ts_by_batch,
+                                    tracker=tracker,
+                                    allow_detached_overflow=True,
+                                )
+
+                    w2b_nodes = [*w2b_r1_nodes, *w2b_r2_nodes, *crowd_nodes]
                     self.db.commit_stage_nodes(tick.id, "wave_2b", w2b_nodes)
 
                 # Evict explicit story/checkpoint caches now (mod_action, wave_3, reputation & aftermath
@@ -1971,23 +2387,37 @@ class SimulationEngine:
                         quoted_node: ContentNode | None = None
                         quoted_platform_id: str | None = None
 
-                        # Cross-platform Wave 3 reference when cartridge supports it
-                        cross_candidates = (
-                            [
-                                n
-                                for n in tick_nodes
-                                if n.platform_id != cart.platform_id
-                                and n.author_id != u.id
-                                and n.status != "removed"
-                                and n.node_type != "mod_notice"
-                            ]
-                            if (
-                                cart.cross_platform_reference_support
-                                and cart.cross_platform_ref_node_type is not None
+                        # Rare, earned cross-platform Wave 3 reference when cartridge supports it
+                        other_plat_nodes = [
+                            n
+                            for n in tick_nodes
+                            if n.platform_id != cart.platform_id
+                            and n.author_id != u.id
+                            and n.status != "removed"
+                            and not n.payload.is_megathread
+                            and n.node_type != "mod_notice"
+                        ]
+                        if (
+                            cart.cross_platform_reference_support
+                            and cart.cross_platform_ref_node_type is not None
+                            and other_plat_nodes
+                        ):
+                            eng_vals = sorted(
+                                n.metrics.likes
+                                + n.metrics.replies_count * 2
+                                + (n.metrics.quotes_count or 0) * 2
+                                + (n.metrics.reposts or 0)
+                                for n in other_plat_nodes
                             )
-                            else []
-                        )
-                        if cross_candidates and self.rng.random() < 0.45:
+                            med_eng = float(eng_vals[len(eng_vals) // 2])
+                            cross_candidates = [
+                                n
+                                for n in other_plat_nodes
+                                if _is_standout_cross_platform_candidate(n, med_eng)
+                            ]
+                        else:
+                            cross_candidates = []
+                        if cross_candidates and self.rng.random() < 0.13:
                             cross_candidates.sort(
                                 key=lambda n: (
                                     1 if n.status == "locked" else 0,
@@ -2002,7 +2432,13 @@ class SimulationEngine:
                             assert ntype is not None
                         else:
                             ntype = sample_node_type_for_wave(
-                                u, cart, "wave_3", allowed_override=allowed_w3, rng=self.rng
+                                u,
+                                cart,
+                                "wave_3",
+                                allowed_override=allowed_w3,
+                                visibility=project.dynamics.visibility,
+                                chapter_num=max(1, chapter_num),
+                                rng=self.rng,
                             )
                             if ntype == "quote":
                                 same_plat = [
@@ -2036,6 +2472,7 @@ class SimulationEngine:
                             u,
                             cart,
                             is_reply=(ntype in ("reply", "quote")),
+                            node_type=ntype,
                             rng=self.rng,
                         )
                         own_intra = [n for n in tick_nodes if n.author_id == u.id]
@@ -2991,6 +3428,7 @@ class SimulationEngine:
                             cart,
                             has_active_memes=has_memes,
                             is_reply=(ntype in ("reply", "quote")),
+                            node_type=ntype,
                             rng=self.rng,
                         )
                         node_days_since = (
@@ -3123,6 +3561,7 @@ class SimulationEngine:
                                 cart,
                                 has_active_memes=has_memes,
                                 is_reply=True,
+                                node_type=r2_ntype,
                                 rng=self.rng,
                             )
                             own_intra = [n for n in r1_nodes if n.author_id == u.id]
@@ -3560,6 +3999,7 @@ class SimulationEngine:
                                 u,
                                 cart,
                                 is_reply=(ntype in ("reply", "quote")),
+                                node_type=ntype,
                                 rng=self.rng,
                             )
                             combined_openers = list(

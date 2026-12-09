@@ -206,8 +206,11 @@ def audit_quality(
         target_id = n.parent_id or n.payload.quoted_node_id
         if not target_id or target_id not in nodes_by_id:
             continue
-        target_tick = tick_by_id.get(nodes_by_id[target_id].tick_id)
+        target_node_obj = nodes_by_id[target_id]
+        target_tick = tick_by_id.get(target_node_obj.tick_id)
         if not target_tick or target_tick.id == t.id:
+            continue
+        if target_node_obj.node_type == "fanwork" or target_tick.tick_type == "time_skip":
             continue
 
         snap_caught_up = t.metadata.cache_stats.get("caught_up_user_ids")

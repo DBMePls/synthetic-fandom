@@ -141,6 +141,7 @@ class UpdateSettingsRequest(BaseModel):
     story_cache_ttl_minutes: int | None = Field(default=None, ge=1)
     gemini_discourse_thinking_budget: int | None = Field(default=None, ge=0)
     gemini_structured_thinking_budget: int | None = Field(default=None, ge=0)
+    crowd_density: Literal["compact", "standard", "bustling"] | None = None
     openai_base_url: str | None = None
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
@@ -155,6 +156,7 @@ def _mask_settings(cfg: LLMRouterConfig) -> dict[str, Any]:
         "story_cache_ttl_minutes": cfg.story_cache_ttl_minutes,
         "gemini_discourse_thinking_budget": cfg.gemini_discourse_thinking_budget,
         "gemini_structured_thinking_budget": cfg.gemini_structured_thinking_budget,
+        "crowd_density": cfg.crowd_density,
         "openai_base_url": cfg.openai_base_url,
         "has_gemini_key": bool(cfg.gemini_api_key.strip()),
         "has_openai_key": bool(cfg.openai_api_key.strip()),

@@ -291,6 +291,7 @@ def test_settings_persistence_across_restarts_and_masking(tmp_path: Path) -> Non
             "cache_story_model": "gemini-3.5-flash-lite",
             "discourse_model": "gemini-3.5-flash-lite",
             "max_cached_calls_per_tick": 33,
+            "crowd_density": "bustling",
             "gemini_api_key": "super-secret-gemini-key",
             "openai_base_url": "https://example.invalid/v1",
         },
@@ -299,6 +300,7 @@ def test_settings_persistence_across_restarts_and_masking(tmp_path: Path) -> Non
     masked = put_resp.json()
     assert masked["cache_story_model"] == "gemini-3.5-flash-lite"
     assert masked["max_cached_calls_per_tick"] == 33
+    assert masked["crowd_density"] == "bustling"
     assert masked["has_gemini_key"] is True
     assert "gemini_api_key" not in masked
     assert "super-secret-gemini-key" not in put_resp.text
@@ -312,6 +314,7 @@ def test_settings_persistence_across_restarts_and_masking(tmp_path: Path) -> Non
     reloaded = get_resp.json()
     assert reloaded["cache_story_model"] == "gemini-3.5-flash-lite"
     assert reloaded["max_cached_calls_per_tick"] == 33
+    assert reloaded["crowd_density"] == "bustling"
     assert reloaded["openai_base_url"] == "https://example.invalid/v1"
     assert reloaded["has_gemini_key"] is True
     assert "super-secret-gemini-key" not in get_resp.text

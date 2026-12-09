@@ -102,6 +102,25 @@ class _FullEngineMockAdapter:
                 cached_tokens=50 if cache_handle else 0,
                 completion_tokens=25,
             )
+        if name == "_CrowdBatchOutput":
+            import re as _re
+
+            aids = _re.findall(r"author_id=([a-zA-Z0-9_-]+)", prompt)
+            replies = [
+                {
+                    "author_id": aid,
+                    "body": f"Quick crowd reply {self.call_count}_{idx}.",
+                    "media_desc": None,
+                    "tags": ["discussion"],
+                }
+                for idx, aid in enumerate(aids)
+            ]
+            return ProviderResponse(
+                text=json.dumps({"replies": replies}),
+                prompt_tokens=90,
+                cached_tokens=50 if cache_handle else 0,
+                completion_tokens=45,
+            )
         if name == "_MacroAftermathOutput":
             return ProviderResponse(
                 text=json.dumps(

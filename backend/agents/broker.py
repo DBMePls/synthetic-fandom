@@ -146,6 +146,7 @@ class MomentaryRegister:
     length_band: LengthBand
     focus_mode: str
     temperature: float
+    attach_media: bool = False
 
 
 @dataclass
@@ -173,6 +174,22 @@ class BrokeredPrompt:
     target_root_id: str | None = None
     quoted_node_id: str | None = None
     quoted_platform_id: str | None = None
+
+
+@dataclass
+class CrowdBatchSpec:
+    target_node: ContentNode
+    root_node: ContentNode
+    cartridge: PlatformCartridge
+    space: Space
+    users: list[User]
+    attach_media_by_user: dict[str, bool]
+    length_band_by_user: dict[str, LengthBand]
+    cache_handle: StoryCacheHandle | None
+    allow_discourse_model: bool
+    system_instruction: str
+    prompt: str
+    temperature: float = 0.90
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +380,26 @@ def roll_focus_mode(
     return gen.choices(list(FOCUS_MODES), weights=weights, k=1)[0]
 
 
+def roll_attach_media(
+    node_type: NodeType | None,
+    cartridge: PlatformCartridge,
+    focus_mode: str,
+    *,
+    rng: random.Random | None = None,
+) -> bool:
+    """Stochastically decide whether an agent attaches an emergent visual/meme media_desc."""
+    gen = rng if rng is not None else random
+    if node_type == "fanwork":
+        return True
+    if node_type in ("mod_notice", "author_post"):
+        return False
+    if focus_mode == "community_and_meme_play":
+        return gen.random() < 0.28
+    effort_delta = float(cartridge.temperament_modifiers.get("effort_delta", 0.0))
+    prob = 0.14 if effort_delta < 0.0 else 0.07
+    return gen.random() < prob
+
+
 def compute_momentary_register(
     user: User,
     cartridge: PlatformCartridge,
@@ -370,6 +407,7 @@ def compute_momentary_register(
     lens_match_boost: bool = False,
     has_active_memes: bool = False,
     is_reply: bool = False,
+    node_type: NodeType | None = None,
     rng: random.Random | None = None,
 ) -> MomentaryRegister:
     """Compute Layer 3 momentary register: code-switching, mask-slip, length band, focus, temp."""
@@ -406,6 +444,7 @@ def compute_momentary_register(
         has_active_memes=has_active_memes,
         rng=gen,
     )
+    attach_media = roll_attach_media(node_type, cartridge, focus_mode, rng=gen)
     temperature = compute_agent_temperature(user.temperament, rng=gen)
 
     return MomentaryRegister(
@@ -415,6 +454,7 @@ def compute_momentary_register(
         length_band=length_band,
         focus_mode=focus_mode,
         temperature=temperature,
+        attach_media=attach_media,
     )
 
 
@@ -1277,16 +1317,19 @@ def build_agent_prompt(
         )
 
     title_hint = "Include a concise title." if need_title else "Do not include a title."
-    fanwork_hint = (
-        " Because this is a fanwork post, you MUST populate `media_desc` with a concise, "
-        "concrete 1-2 sentence description of the derivative visual or creative artifact grounded in the story."
-        if node_type == "fanwork"
-        else (
-            " Leave `media_desc` null on most posts (~80-85% of the time); only populate `media_desc` "
-            "(~15-20% when it genuinely enhances the post) with a concise 1-sentence description of an inline "
-            "visual attachment (such as a reaction image, simple diagram, doodle, or visual joke grounded in the discussion)."
+    if node_type == "fanwork":
+        fanwork_hint = (
+            " Because this is a fanwork post, you MUST populate `media_desc` with a concise, "
+            "concrete 1-2 sentence description of the derivative visual or creative artifact grounded in the story."
         )
-    )
+    elif register.attach_media:
+        fanwork_hint = (
+            " Populate `media_desc` with a concise 1-sentence description of an inline visual attachment "
+            "(such as a reaction image, meme edit, funny screenshot, crude diagram, or visual gag emerging "
+            "strictly from the story or thread) alongside your caption."
+        )
+    else:
+        fanwork_hint = " Leave `media_desc` null."
     prompt_parts.append(
         f"Task: compose a single {node_type} in {space.display_name}. {title_hint}{fanwork_hint} "
         "Emit 1-3 concise lowercase topic tags."
@@ -1308,4 +1351,120 @@ def build_agent_prompt(
         target_root_id=target_node.root_id if target_node is not None else None,
         quoted_node_id=quoted_node.id if quoted_node is not None else None,
         quoted_platform_id=quoted_platform_id,
+    )
+
+
+def build_crowd_batch_prompt(
+    *,
+    db: Database,
+    project: Project,
+    target_node: ContentNode,
+    root_node: ContentNode,
+    cartridge: PlatformCartridge,
+    space: Space,
+    users: Sequence[User],
+    cache_handle: StoryCacheHandle | None,
+    allow_discourse_model: bool,
+    zeitgeist: ZeitgeistState,
+    current_chapter_num: int,
+    overused_openers: Sequence[str] = (),
+    author_roles_by_id: Mapping[str, AccountRole] | None = None,
+    extra_nodes_by_id: Mapping[str, ContentNode] | None = None,
+    rng: random.Random | None = None,
+) -> CrowdBatchSpec:
+    """Assemble one budget-batched prompt for 4-6 distinct brief/fragment crowd replies."""
+    gen = rng if rng is not None else random
+    effort_delta = float(cartridge.temperament_modifiers.get("effort_delta", 0.0))
+    has_memes = bool(zeitgeist.active_memes_with_age)
+
+    sys_lines = [
+        "Any attached story text is serialized fiction consumed by willing readers.",
+        "You are simulating a small batch of distinct, ordinary online community members replying to the same post.",
+        "None of them are helpful AI assistants, detached literary critics, or English-class essayists.",
+        "Punctuation Rule: NEVER use semicolons (;) or em-dashes (—) on fragment or brief replies.",
+        "Anti-Filler & Anti-Sitcom Rule: NEVER open with 'Honestly,' or polite 'Yes, and!' validation, and avoid corny sanitized sitcom exclamations.",
+        "Anti-Essay-Polish Rule: prefer messy half-thoughts, blunt single-emotion takes, casual laziness, dry sarcasm, and imperfect casual phrasing over neat 3-part clauses or clever wrap-up closers.",
+        "Natural Online Bluntness Rule: match the story's maturity and each user's temperament/friction with natural online bluntness instead of forcing PG-13 politeness.",
+        "Canon-Era Grounding Rule: stay strictly inside the story's own world and technology level.",
+        f"Platform format constraints: {cartridge.format_constraints}",
+        f"Platform social dynamics: {cartridge.culture_physics}",
+    ]
+    if space.local_culture_note.strip():
+        sys_lines.append(
+            f"Local space culture ({space.display_name}): "
+            f"{_truncate_snippet(space.local_culture_note, 220)}"
+        )
+
+    attach_media_by_user: dict[str, bool] = {}
+    length_band_by_user: dict[str, LengthBand] = {}
+    roster_lines: list[str] = []
+
+    for u in users:
+        temp = u.temperament or UserTemperament()
+        eff_effort = _clamp(temp.effort + effort_delta)
+        frag_prob = 0.65 if effort_delta < 0.0 else (0.50 if eff_effort < 0.55 else 0.30)
+        band: LengthBand = "fragment" if gen.random() < frag_prob else "brief"
+        length_band_by_user[u.id] = band
+
+        focus = (
+            "community_and_meme_play"
+            if (has_memes and temp.irony_shield >= 0.55 and gen.random() < 0.35)
+            else "personal_gut_reaction"
+        )
+        attach = roll_attach_media("reply", cartridge, focus, rng=gen)
+        attach_media_by_user[u.id] = attach
+
+        len_label = "fragment (strictly 2-10 words)" if band == "fragment" else "brief (10-25 words)"
+        media_label = (
+            "include concise 1-sentence emergent media_desc (reaction image/meme edit/doodle)"
+            if attach
+            else "leave media_desc null"
+        )
+        roster_lines.append(
+            f"- author_id={u.id} | @{u.handle} | style: {u.style_fingerprint} | "
+            f"identity: {_truncate_snippet(u.identity_anchor, 120)} | "
+            f"temp(stub={temp.stubbornness:.2f}, fric={temp.friction:.2f}, irony={temp.irony_shield:.2f}) | "
+            f"length: {len_label} | media: {media_label}"
+        )
+
+    thread_ctx = build_thread_context(
+        db,
+        project.id,
+        target_node,
+        cartridge,
+        author_roles_by_id=author_roles_by_id,
+        extra_nodes_by_id=extra_nodes_by_id,
+        compact=True,
+    )
+
+    prompt_parts = [
+        f"Space: {space.display_name} | Current chapter: {current_chapter_num}",
+        thread_ctx,
+        "Assigned commenters (write ONE distinct reply per listed author_id, honoring each user's style, length, and media rule):\n"
+        + "\n".join(roster_lines),
+    ]
+    if overused_openers:
+        prompt_parts.append(
+            "Overused opening phrases to avoid: "
+            + ", ".join(f'"{p}"' for p in overused_openers)
+        )
+    prompt_parts.append(
+        "Task: return JSON with `replies` containing one entry per listed `author_id` above. "
+        "Make every voice sound genuinely different (never echo each other's openers or phrasing), "
+        "and emit 1-3 concise lowercase topic tags per reply."
+    )
+
+    return CrowdBatchSpec(
+        target_node=target_node,
+        root_node=root_node,
+        cartridge=cartridge,
+        space=space,
+        users=list(users),
+        attach_media_by_user=attach_media_by_user,
+        length_band_by_user=length_band_by_user,
+        cache_handle=cache_handle,
+        allow_discourse_model=allow_discourse_model,
+        system_instruction="\n".join(sys_lines),
+        prompt="\n\n".join(prompt_parts),
+        temperature=round(gen.uniform(0.85, 0.98), 3),
     )
