@@ -733,3 +733,303 @@ def test_batch_thinking_budget_override(monkeypatch: pytest.MonkeyPatch) -> None
         assert recorded_budgets == [256, 0]
 
     asyncio.run(_run())
+
+
+def test_prefix_ordering_for_automatic_caching_gemini_and_openai() -> None:
+    async def _run() -> None:
+        # 1. Gemini verbatim_prefix: static system_instruction + verbatim_xml FIRST
+        gem_calls: list[dict[str, Any]] = []
+
+        class _FakeGemModels:
+            async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+                gem_calls.append({"contents": contents, "config": config})
+                return SimpleNamespace(
+                    text="ok",
+                    usage_metadata=SimpleNamespace(
+                        prompt_token_count=100,
+                        cached_content_token_count=80,
+                        candidates_token_count=5,
+                    ),
+                    prompt_feedback=None,
+                    candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name="STOP"))],
+                )
+
+        gem_adapter = GeminiProviderAdapter(
+            api_key="k",
+            client=SimpleNamespace(aio=SimpleNamespace(models=_FakeGemModels())),
+        )
+        prefix_handle = StoryCacheHandle(
+            cache_key="full:ch_1",
+            mode="verbatim_prefix",
+            model_name="gemini-4-flash",
+            cache_id=None,
+            verbatim_xml='<NEWLY_RELEASED_CHAPTER num="1">STATIC_STORY_TEXT</NEWLY_RELEASED_CHAPTER>',
+            token_count=500,
+            max_chapter_num=1,
+            ttl_minutes=20,
+            system_instruction="STATIC_PREAMBLE",
+        )
+        await gem_adapter.generate(
+            model="gemini-4-flash",
+            prompt="Persona A prompt",
+            system_instruction="Platform A instructions",
+            temperature=0.8,
+            cache_handle=prefix_handle,
+            response_model=None,
+        )
+        await gem_adapter.generate(
+            model="gemini-4-flash",
+            prompt="Persona B prompt",
+            system_instruction="Platform B instructions",
+            temperature=0.8,
+            cache_handle=prefix_handle,
+            response_model=None,
+        )
+        assert gem_calls[0]["config"].system_instruction == "STATIC_PREAMBLE"
+        assert gem_calls[1]["config"].system_instruction == "STATIC_PREAMBLE"
+        assert gem_calls[0]["contents"].startswith(prefix_handle.verbatim_xml)
+        assert gem_calls[1]["contents"].startswith(prefix_handle.verbatim_xml)
+        assert "Platform A instructions" in gem_calls[0]["contents"]
+        assert "Platform B instructions" in gem_calls[1]["contents"]
+
+        # 2. OpenAI-compat: static system message FIRST, varying instructions in user message
+        oai_calls: list[dict[str, Any]] = []
+
+        class _FakeCompletions:
+            async def create(self, **kwargs: Any) -> Any:
+                oai_calls.append(kwargs)
+                return SimpleNamespace(
+                    usage=SimpleNamespace(
+                        prompt_tokens=120,
+                        completion_tokens=10,
+                        prompt_tokens_details=SimpleNamespace(cached_tokens=90),
+                    ),
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content='{"summary": "hi", "score": 4}', refusal=None),
+                        )
+                    ],
+                )
+
+        oai_adapter = OpenAICompatProviderAdapter(
+            api_key="k",
+            base_url="https://api.deepseek.com/v1",
+            client=SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+        )
+        await oai_adapter.generate(
+            model="deepseek-chat",
+            prompt="Persona A",
+            system_instruction="Platform A",
+            temperature=0.8,
+            cache_handle=prefix_handle,
+            response_model=StrictSampleOutput,
+        )
+        await oai_adapter.generate(
+            model="deepseek-chat",
+            prompt="Persona B",
+            system_instruction="Platform B",
+            temperature=0.8,
+            cache_handle=prefix_handle,
+            response_model=None,
+        )
+        assert oai_calls[0]["messages"][0] == oai_calls[1]["messages"][0]
+        assert oai_calls[0]["messages"][0]["role"] == "system"
+        assert oai_calls[0]["messages"][0]["content"].startswith("STATIC_PREAMBLE")
+        assert prefix_handle.verbatim_xml in oai_calls[0]["messages"][0]["content"]
+        assert "Platform A" in oai_calls[0]["messages"][1]["content"]
+        assert "Platform B" in oai_calls[1]["messages"][1]["content"]
+
+    asyncio.run(_run())
+
+
+def test_anthropic_adapter_and_openrouter_cache_control() -> None:
+    from backend.agents.llm_router import AnthropicProviderAdapter, detect_provider
+
+    assert detect_provider("claude-3-5-sonnet-latest") == ("anthropic", "claude-3-5-sonnet-latest")
+    assert detect_provider("anthropic/claude-3-5-sonnet-latest") == (
+        "anthropic",
+        "claude-3-5-sonnet-latest",
+    )
+    assert detect_provider(
+        "anthropic/claude-3.5-sonnet",
+        openai_base_url="https://openrouter.ai/api/v1",
+        anthropic_api_key="",
+    ) == ("openai_compat", "anthropic/claude-3.5-sonnet")
+
+    async def _run() -> None:
+        captured_ant: list[dict[str, Any]] = []
+
+        class _FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "content": [{"type": "text", "text": '{"summary": "claude", "score": 9}'}],
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 20,
+                        "cache_read_input_tokens": 300,
+                        "cache_creation_input_tokens": 0,
+                        "output_tokens": 12,
+                    },
+                }
+
+        class _FakeHttpClient:
+            async def post(self, path: str, *, json: dict[str, Any], headers: dict[str, str]) -> Any:
+                captured_ant.append({"path": path, "json": json, "headers": headers})
+                return _FakeResp()
+
+        ant_adapter = AnthropicProviderAdapter(api_key="sk-ant-test", client=_FakeHttpClient())
+        router = LLMRouter(
+            LLMRouterConfig(
+                cache_story_model="claude-3-5-sonnet-latest",
+                anthropic_api_key="sk-ant-test",
+                retry_base_delay_seconds=0.0,
+            ),
+            anthropic_adapter=ant_adapter,
+        )
+        prefix_handle = StoryCacheHandle(
+            cache_key="full:ch_1",
+            mode="verbatim_prefix",
+            model_name="claude-3-5-sonnet-latest",
+            cache_id=None,
+            verbatim_xml='<NEWLY_RELEASED_CHAPTER num="1">STORY_XML</NEWLY_RELEASED_CHAPTER>',
+            token_count=300,
+            max_chapter_num=1,
+            ttl_minutes=20,
+            system_instruction="STATIC_PREAMBLE",
+        )
+        res = await router.generate_structured(
+            "React!",
+            response_model=StrictSampleOutput,
+            role="cache_story",
+            system_instruction="Per-call rules",
+            cache_handle=prefix_handle,
+        )
+        assert res.ok is True
+        assert res.parsed == StrictSampleOutput(summary="claude", score=9)
+        assert res.cached_tokens == 300
+        assert res.prompt_tokens == 320
+        req = captured_ant[0]
+        assert req["headers"]["x-api-key"] == "sk-ant-test"
+        assert req["json"]["system"][1]["cache_control"] == {"type": "ephemeral"}
+        assert req["json"]["system"][1]["text"] == prefix_handle.verbatim_xml
+
+        # OpenRouter anthropic/* also injects cache_control on system story block
+        or_calls: list[dict[str, Any]] = []
+
+        class _FakeORCompletions:
+            async def create(self, **kwargs: Any) -> Any:
+                or_calls.append(kwargs)
+                return SimpleNamespace(
+                    usage=SimpleNamespace(prompt_tokens=50, completion_tokens=5, prompt_tokens_details=None),
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content="nice", refusal=None),
+                        )
+                    ],
+                )
+
+        or_adapter = OpenAICompatProviderAdapter(
+            api_key="or-key",
+            base_url="https://openrouter.ai/api/v1",
+            client=SimpleNamespace(chat=SimpleNamespace(completions=_FakeORCompletions())),
+        )
+        await or_adapter.generate(
+            model="anthropic/claude-3.5-sonnet",
+            prompt="Hi",
+            system_instruction="Rules",
+            temperature=0.7,
+            cache_handle=prefix_handle,
+            response_model=None,
+        )
+        sys_content = or_calls[0]["messages"][0]["content"]
+        assert isinstance(sys_content, list)
+        assert sys_content[1]["cache_control"] == {"type": "ephemeral"}
+
+    asyncio.run(_run())
+
+
+def test_gemini_thinking_level_and_openai_json_mode_fallback() -> None:
+    async def _run() -> None:
+        # 1. Gemini thinking_level
+        gem_cfgs: list[Any] = []
+
+        class _FakeGemModels:
+            async def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+                gem_cfgs.append(config)
+                return SimpleNamespace(
+                    text="ok",
+                    usage_metadata=SimpleNamespace(
+                        prompt_token_count=10,
+                        cached_content_token_count=0,
+                        candidates_token_count=3,
+                    ),
+                    prompt_feedback=None,
+                    candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name="STOP"))],
+                )
+
+        gem_adapter = GeminiProviderAdapter(
+            api_key="k",
+            client=SimpleNamespace(aio=SimpleNamespace(models=_FakeGemModels())),
+        )
+        router_g = LLMRouter(
+            LLMRouterConfig(
+                cache_story_model="gemini-4-flash",
+                gemini_thinking_level="low",
+                retry_base_delay_seconds=0.0,
+            ),
+            gemini_adapter=gem_adapter,
+        )
+        rg = await router_g.generate_text("hi", role="cache_story")
+        assert rg.ok is True
+        assert gem_cfgs[0].thinking_config is not None
+        assert str(gem_cfgs[0].thinking_config.thinking_level).upper().endswith("LOW")
+
+        # 2. OpenAI-compat response_format={"type": "json_object"} fallback & capability caching
+        oai_kwargs: list[dict[str, Any]] = []
+
+        class _NoJsonModeCompletions:
+            async def create(self, **kwargs: Any) -> Any:
+                oai_kwargs.append(dict(kwargs))
+                if "response_format" in kwargs:
+                    raise RuntimeError("400 Bad Request: response_format json_object is unsupported")
+                return SimpleNamespace(
+                    usage=SimpleNamespace(prompt_tokens=20, completion_tokens=8, prompt_tokens_details=None),
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(
+                                content='Here is the JSON:\n```json\n{"summary": "fallback", "score": 6}\n```',
+                                refusal=None,
+                            ),
+                        )
+                    ],
+                )
+
+        oai_adapter = OpenAICompatProviderAdapter(
+            api_key="k",
+            base_url="http://localhost:11434/v1",
+            client=SimpleNamespace(chat=SimpleNamespace(completions=_NoJsonModeCompletions())),
+        )
+        router_o = LLMRouter(
+            LLMRouterConfig(
+                structured_json_model="local-llama",
+                openai_base_url="http://localhost:11434/v1",
+                retry_base_delay_seconds=0.0,
+            ),
+            openai_adapter=oai_adapter,
+        )
+        r1 = await router_o.generate_structured("go 1", response_model=StrictSampleOutput)
+        r2 = await router_o.generate_structured("go 2", response_model=StrictSampleOutput)
+        assert r1.ok and r1.parsed == StrictSampleOutput(summary="fallback", score=6)
+        assert r2.ok and r2.parsed == StrictSampleOutput(summary="fallback", score=6)
+        # First call tried response_format then retried without; second call skipped response_format
+        assert "response_format" in oai_kwargs[0]
+        assert "response_format" not in oai_kwargs[1]
+        assert "response_format" not in oai_kwargs[2]
+
+    asyncio.run(_run())

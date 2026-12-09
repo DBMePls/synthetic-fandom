@@ -19,7 +19,8 @@ from backend.core.models import Chapter, UserTemperament, WorkType
 T = TypeVar("T", bound=BaseModel)
 
 ModelRole = Literal["cache_story", "discourse", "structured_json"]
-ProviderKind = Literal["gemini", "openai_compat"]
+ProviderKind = Literal["gemini", "openai_compat", "anthropic"]
+ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 CacheMode = Literal["explicit_cache", "verbatim_prefix"]
 SkipReason = Literal[
     "safety_refusal",
@@ -76,10 +77,12 @@ PERSISTED_SETTING_FIELDS: tuple[str, ...] = (
     "gemini_discourse_thinking_budget",
     "gemini_structured_thinking_budget",
     "gemini_batch_thinking_budget",
+    "gemini_thinking_level",
     "crowd_density",
     "openai_base_url",
     "gemini_api_key",
     "openai_api_key",
+    "anthropic_api_key",
 )
 
 
@@ -117,6 +120,7 @@ class LLMRouterConfig(BaseModel):
     gemini_api_key: str = ""
     openai_api_key: str = ""
     openai_base_url: str = ""
+    anthropic_api_key: str = ""
     cache_story_model: str = "gemini-3.8-flash"
     discourse_model: str = ""
     structured_json_model: str = "gemini-3.8-flash"
@@ -129,6 +133,7 @@ class LLMRouterConfig(BaseModel):
     gemini_discourse_thinking_budget: int | None = Field(default=0, ge=0)
     gemini_structured_thinking_budget: int | None = Field(default=512, ge=0)
     gemini_batch_thinking_budget: int | None = Field(default=0, ge=0)
+    gemini_thinking_level: ThinkingLevel | None = None
     crowd_density: CrowdDensity = "standard"
     max_concurrency: int = Field(default=8, ge=1)
     max_retries: int = Field(default=2, ge=0)
@@ -151,10 +156,17 @@ class LLMRouterConfig(BaseModel):
                 return None
             return int(raw)
 
+        def _optional_thinking_level_env(name: str) -> ThinkingLevel | None:
+            raw = os.environ.get(name, "").strip().lower()
+            if raw in ("minimal", "low", "medium", "high"):
+                return raw  # type: ignore[return-value]
+            return None
+
         return cls(
             gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
             openai_api_key=os.environ.get("OPENAI_API_KEY", "").strip(),
             openai_base_url=os.environ.get("OPENAI_BASE_URL", "").strip(),
+            anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", "").strip(),
             cache_story_model=os.environ.get(
                 "CACHE_STORY_MODEL", "gemini-3.8-flash"
             ).strip()
@@ -183,6 +195,7 @@ class LLMRouterConfig(BaseModel):
             gemini_batch_thinking_budget=_optional_int_env(
                 "GEMINI_BATCH_THINKING_BUDGET", 0
             ),
+            gemini_thinking_level=_optional_thinking_level_env("GEMINI_THINKING_LEVEL"),
             crowd_density=(
                 raw_cd
                 if (raw_cd := os.environ.get("CROWD_DENSITY", "standard").strip().lower())
@@ -211,15 +224,26 @@ class LLMRouterConfig(BaseModel):
             return base
 
 
-def detect_provider(model_name: str) -> tuple[ProviderKind, str]:
+def detect_provider(
+    model_name: str,
+    *,
+    openai_base_url: str = "",
+    anthropic_api_key: str = "",
+) -> tuple[ProviderKind, str]:
     cleaned = model_name.strip()
     lower = cleaned.lower()
     if lower.startswith("gemini/"):
         return "gemini", cleaned[len("gemini/") :]
     if lower.startswith("openai/"):
         return "openai_compat", cleaned[len("openai/") :]
+    if lower.startswith("anthropic/"):
+        if "openrouter.ai" in openai_base_url.lower() and not anthropic_api_key.strip():
+            return "openai_compat", cleaned
+        return "anthropic", cleaned[len("anthropic/") :]
     if lower.startswith("gemini"):
         return "gemini", cleaned
+    if lower.startswith("claude"):
+        return "anthropic", cleaned
     return "openai_compat", cleaned
 
 
@@ -334,7 +358,24 @@ def _strip_additional_properties(schema: Any) -> Any:
 
 def _extract_json_text(raw: str) -> str:
     match = _JSON_FENCE_RE.match(raw)
-    return match.group(1).strip() if match else raw.strip()
+    if match:
+        return match.group(1).strip()
+    inner_fence = re.search(
+        r"```(?:json)?\s*(.*?)\s*```", raw, flags=re.IGNORECASE | re.DOTALL
+    )
+    if inner_fence:
+        return inner_fence.group(1).strip()
+    stripped = raw.strip()
+    if stripped and stripped[0] not in ("{", "["):
+        obj_start = stripped.find("{")
+        obj_end = stripped.rfind("}")
+        if obj_start != -1 and obj_end > obj_start:
+            return stripped[obj_start : obj_end + 1].strip()
+        arr_start = stripped.find("[")
+        arr_end = stripped.rfind("]")
+        if arr_start != -1 and arr_end > arr_start:
+            return stripped[arr_start : arr_end + 1].strip()
+    return stripped
 
 
 # ---------------------------------------------------------------------------
@@ -485,7 +526,7 @@ class GeminiProviderAdapter:
         self._api_key = api_key
         self._safety_threshold = safety_threshold
         self._client = client
-        self._unsupported_thinking_models: set[tuple[str, int]] = set()
+        self._unsupported_thinking_configs: set[tuple[str, str]] = set()
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -570,6 +611,7 @@ class GeminiProviderAdapter:
         cache_handle: StoryCacheHandle | None,
         response_model: type[BaseModel] | None,
         thinking_budget: int | None = None,
+        thinking_level: ThinkingLevel | None = None,
     ) -> ProviderResponse:
         from google.genai import types
 
@@ -588,13 +630,25 @@ class GeminiProviderAdapter:
                 contents: str = f"[INSTRUCTIONS]\n{system_instruction.strip()}\n\n{prompt}"
             else:
                 contents = prompt
+        elif cache_handle is not None and cache_handle.mode == "verbatim_prefix":
+            # Prefix-cache ordering: static fiction preamble + verbatim_xml FIRST so
+            # automatic prefix caching hits across platform/space/persona switches.
+            static_sys = (
+                cache_handle.system_instruction.strip()
+                or DEFAULT_FICTION_SYSTEM_INSTRUCTION
+            )
+            config_kwargs["system_instruction"] = static_sys
+            if system_instruction and system_instruction.strip():
+                contents = (
+                    f"{cache_handle.verbatim_xml}\n\n"
+                    f"[INSTRUCTIONS]\n{system_instruction.strip()}\n\n{prompt}"
+                )
+            else:
+                contents = f"{cache_handle.verbatim_xml}\n\n{prompt}"
         else:
             if system_instruction and system_instruction.strip():
                 config_kwargs["system_instruction"] = system_instruction
-            if cache_handle is not None and cache_handle.mode == "verbatim_prefix":
-                contents = f"{cache_handle.verbatim_xml}\n\n{prompt}"
-            else:
-                contents = prompt
+            contents = prompt
 
         if response_model is not None:
             # Safeguard #2: Strip additionalProperties from Pydantic extra="forbid" schemas
@@ -604,11 +658,22 @@ class GeminiProviderAdapter:
                 response_model.model_json_schema()
             )
 
-        use_thinking_budget = (
+        thinking_key: str | None = None
+        if (
+            thinking_level is not None
+            and (model, f"level:{thinking_level}")
+            not in self._unsupported_thinking_configs
+        ):
+            thinking_key = f"level:{thinking_level}"
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=thinking_level
+            )
+        elif (
             thinking_budget is not None
-            and (model, thinking_budget) not in self._unsupported_thinking_models
-        )
-        if use_thinking_budget:
+            and (model, f"budget:{thinking_budget}")
+            not in self._unsupported_thinking_configs
+        ):
+            thinking_key = f"budget:{thinking_budget}"
             config_kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_budget=thinking_budget
             )
@@ -621,20 +686,20 @@ class GeminiProviderAdapter:
             )
         except Exception as exc:
             err_lower = str(exc).lower()
-            if use_thinking_budget and (
+            if thinking_key is not None and (
                 "thinking" in err_lower
                 or "budget" in err_lower
+                or "level" in err_lower
                 or "invalid_argument" in err_lower
                 or "400" in err_lower
             ):
-                assert thinking_budget is not None
                 config_kwargs.pop("thinking_config", None)
                 resp = await client.aio.models.generate_content(
                     model=model,
                     contents=contents,
                     config=types.GenerateContentConfig(**config_kwargs),
                 )
-                self._unsupported_thinking_models.add((model, thinking_budget))
+                self._unsupported_thinking_configs.add((model, thinking_key))
             else:
                 raise
 
@@ -703,6 +768,7 @@ class OpenAICompatProviderAdapter:
         self._api_key = api_key
         self._base_url = base_url
         self._client = client
+        self._unsupported_json_mode: set[tuple[str, str]] = set()
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -744,40 +810,103 @@ class OpenAICompatProviderAdapter:
         thinking_budget: int | None = None,
     ) -> ProviderResponse:
         client = self._get_client()
-        messages: list[dict[str, str]] = []
+        messages: list[dict[str, Any]] = []
 
-        sys_parts: list[str] = []
-        if system_instruction and system_instruction.strip():
-            sys_parts.append(system_instruction.strip())
-        if response_model is not None:
-            schema_json = json.dumps(response_model.model_json_schema())
-            sys_parts.append(
-                f"Return valid JSON matching this schema exactly without extra keys:\n{schema_json}"
+        if cache_handle is not None:
+            # Prefix-cache ordering: static fiction preamble + verbatim_xml FIRST in system
+            # message so OpenAI, DeepSeek, OpenRouter, and local KV caches hit across calls.
+            static_sys = (
+                cache_handle.system_instruction.strip()
+                or DEFAULT_FICTION_SYSTEM_INSTRUCTION
             )
-        if sys_parts:
-            messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
+            is_openrouter_anthropic = "openrouter.ai" in self._base_url.lower() and (
+                "anthropic/" in model.lower() or "claude" in model.lower()
+            )
+            if is_openrouter_anthropic:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": [
+                            {"type": "text", "text": static_sys},
+                            {
+                                "type": "text",
+                                "text": cache_handle.verbatim_xml,
+                                "cache_control": {"type": "ephemeral"},
+                            },
+                        ],
+                    }
+                )
+            else:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": f"{static_sys}\n\n{cache_handle.verbatim_xml}",
+                    }
+                )
 
-        if cache_handle is not None and cache_handle.mode == "verbatim_prefix":
-            user_content = f"{cache_handle.verbatim_xml}\n\n{prompt}"
+            user_parts: list[str] = []
+            if system_instruction and system_instruction.strip():
+                user_parts.append(f"[INSTRUCTIONS]\n{system_instruction.strip()}")
+            if response_model is not None:
+                schema_json = json.dumps(response_model.model_json_schema())
+                user_parts.append(
+                    f"Return valid JSON matching this schema exactly without extra keys:\n{schema_json}"
+                )
+            user_parts.append(prompt)
+            messages.append({"role": "user", "content": "\n\n".join(user_parts)})
         else:
-            user_content = prompt
-        messages.append({"role": "user", "content": user_content})
+            sys_parts: list[str] = []
+            if system_instruction and system_instruction.strip():
+                sys_parts.append(system_instruction.strip())
+            if response_model is not None:
+                schema_json = json.dumps(response_model.model_json_schema())
+                sys_parts.append(
+                    f"Return valid JSON matching this schema exactly without extra keys:\n{schema_json}"
+                )
+            if sys_parts:
+                messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
+            messages.append({"role": "user", "content": prompt})
 
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
         }
-        if response_model is not None:
+        json_key = (self._base_url, model)
+        use_json_mode = (
+            response_model is not None and json_key not in self._unsupported_json_mode
+        )
+        if use_json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
-        resp = await client.chat.completions.create(**kwargs)
+        try:
+            resp = await client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if use_json_mode and (
+                "response_format" in err_lower
+                or "json_object" in err_lower
+                or "json mode" in err_lower
+                or "unsupported" in err_lower
+                or "invalid" in err_lower
+                or "400" in err_lower
+                or "422" in err_lower
+            ):
+                self._unsupported_json_mode.add(json_key)
+                kwargs.pop("response_format", None)
+                resp = await client.chat.completions.create(**kwargs)
+            else:
+                raise
 
         usage = getattr(resp, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
         completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
         details = getattr(usage, "prompt_tokens_details", None)
-        cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+        cached_tokens = int(
+            getattr(details, "cached_tokens", 0)
+            or getattr(usage, "cache_read_input_tokens", 0)
+            or 0
+        )
 
         choices = getattr(resp, "choices", None) or []
         if not choices:
@@ -809,6 +938,148 @@ class OpenAICompatProviderAdapter:
             text=content,
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+            refused=False,
+        )
+
+
+class AnthropicProviderAdapter:
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        base_url: str = "https://api.anthropic.com",
+        max_tokens: int = 4096,
+        client: Any | None = None,
+    ) -> None:
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._max_tokens = max_tokens
+        self._client = client
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            import httpx
+
+            self._client = httpx.AsyncClient(base_url=self._base_url, timeout=120.0)
+        return self._client
+
+    async def count_tokens(self, *, model: str, text: str) -> int:
+        return estimate_tokens(text)
+
+    async def create_cache(
+        self,
+        *,
+        model: str,
+        verbatim_xml: str,
+        system_instruction: str,
+        ttl_minutes: int,
+    ) -> tuple[str, int]:
+        raise NotImplementedError(
+            "Anthropic uses ephemeral cache_control blocks on verbatim prefixes"
+        )
+
+    async def delete_cache(self, cache_id: str) -> None:
+        return None
+
+    async def generate(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        system_instruction: str | None,
+        temperature: float,
+        cache_handle: StoryCacheHandle | None,
+        response_model: type[BaseModel] | None,
+        thinking_budget: int | None = None,
+    ) -> ProviderResponse:
+        client = self._get_client()
+        system_blocks: list[dict[str, Any]] = []
+        user_parts: list[str] = []
+
+        if cache_handle is not None:
+            static_sys = (
+                cache_handle.system_instruction.strip()
+                or DEFAULT_FICTION_SYSTEM_INSTRUCTION
+            )
+            system_blocks.append({"type": "text", "text": static_sys})
+            system_blocks.append(
+                {
+                    "type": "text",
+                    "text": cache_handle.verbatim_xml,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            )
+            if system_instruction and system_instruction.strip():
+                user_parts.append(f"[INSTRUCTIONS]\n{system_instruction.strip()}")
+            if response_model is not None:
+                schema_json = json.dumps(response_model.model_json_schema())
+                user_parts.append(
+                    f"Return valid JSON matching this schema exactly without extra keys:\n{schema_json}"
+                )
+            user_parts.append(prompt)
+        else:
+            if system_instruction and system_instruction.strip():
+                system_blocks.append({"type": "text", "text": system_instruction.strip()})
+            if response_model is not None:
+                schema_json = json.dumps(response_model.model_json_schema())
+                system_blocks.append(
+                    {
+                        "type": "text",
+                        "text": (
+                            "Return valid JSON matching this schema exactly without extra keys:\n"
+                            f"{schema_json}"
+                        ),
+                    }
+                )
+            user_parts.append(prompt)
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "max_tokens": self._max_tokens,
+            "temperature": min(1.0, max(0.0, temperature)),
+            "messages": [{"role": "user", "content": "\n\n".join(user_parts)}],
+        }
+        if system_blocks:
+            payload["system"] = system_blocks
+
+        headers = {
+            "x-api-key": self._api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        resp = await client.post("/v1/messages", json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+
+        usage = data.get("usage") or {}
+        input_tokens = int(usage.get("input_tokens", 0) or 0)
+        cache_read = int(usage.get("cache_read_input_tokens", 0) or 0)
+        cache_create = int(usage.get("cache_creation_input_tokens", 0) or 0)
+        prompt_tokens = input_tokens + cache_read + cache_create
+        completion_tokens = int(usage.get("output_tokens", 0) or 0)
+
+        stop_reason = str(data.get("stop_reason") or "").lower()
+        blocks = data.get("content") or []
+        text_parts = [
+            str(b.get("text", ""))
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        combined_text = "\n".join(p for p in text_parts if p).strip() or None
+        if stop_reason == "refusal" or combined_text is None:
+            return ProviderResponse(
+                text=None,
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cache_read,
+                completion_tokens=completion_tokens,
+                refused=True,
+                refusal_reason=stop_reason or "EMPTY_CONTENT",
+            )
+        return ProviderResponse(
+            text=combined_text,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cache_read,
             completion_tokens=completion_tokens,
             refused=False,
         )
@@ -920,10 +1191,12 @@ class LLMRouter:
         *,
         gemini_adapter: LLMProviderAdapter | None = None,
         openai_adapter: LLMProviderAdapter | None = None,
+        anthropic_adapter: LLMProviderAdapter | None = None,
     ) -> None:
         self.config = config or LLMRouterConfig()
         self._custom_gemini = gemini_adapter is not None
         self._custom_openai = openai_adapter is not None
+        self._custom_anthropic = anthropic_adapter is not None
         self._gemini = gemini_adapter or GeminiProviderAdapter(
             api_key=self.config.gemini_api_key,
             safety_threshold=self.config.gemini_safety_threshold,
@@ -931,6 +1204,9 @@ class LLMRouter:
         self._openai = openai_adapter or OpenAICompatProviderAdapter(
             api_key=self.config.openai_api_key,
             base_url=self.config.openai_base_url,
+        )
+        self._anthropic = anthropic_adapter or AnthropicProviderAdapter(
+            api_key=self.config.anthropic_api_key,
         )
         self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
 
@@ -947,9 +1223,17 @@ class LLMRouter:
                 api_key=new_config.openai_api_key,
                 base_url=new_config.openai_base_url,
             )
+        if not self._custom_anthropic:
+            self._anthropic = AnthropicProviderAdapter(
+                api_key=new_config.anthropic_api_key,
+            )
 
     def _adapter_for(self, provider: ProviderKind) -> LLMProviderAdapter:
-        return self._gemini if provider == "gemini" else self._openai
+        if provider == "gemini":
+            return self._gemini
+        if provider == "anthropic":
+            return self._anthropic
+        return self._openai
 
     def create_usage_tracker(self) -> TickUsageTracker:
         return TickUsageTracker(
@@ -976,7 +1260,11 @@ class LLMRouter:
                     f"is attached; must route to CACHE_STORY_MODEL ({self.config.cache_story_model!r})"
                 )
             canonical = self.config.cache_story_model
-            provider, api_model = detect_provider(canonical)
+            provider, api_model = detect_provider(
+                canonical,
+                openai_base_url=self.config.openai_base_url,
+                anthropic_api_key=self.config.anthropic_api_key,
+            )
             if cache_handle.mode == "explicit_cache" and provider != "gemini":
                 raise CacheRoutingError(
                     f"Explicit cache handle requires Gemini provider, got {provider!r} for {canonical!r}"
@@ -992,7 +1280,11 @@ class LLMRouter:
         else:
             canonical = self.config.structured_json_model or self.config.cache_story_model
 
-        provider, api_model = detect_provider(canonical)
+        provider, api_model = detect_provider(
+            canonical,
+            openai_base_url=self.config.openai_base_url,
+            anthropic_api_key=self.config.anthropic_api_key,
+        )
         return provider, api_model, canonical
 
     def _check_context_limit(
@@ -1184,7 +1476,11 @@ class LLMRouter:
     ) -> None:
         if handle.mode != "explicit_cache" or not handle.cache_id or handle.evicted:
             return
-        provider, _ = detect_provider(handle.model_name)
+        provider, _ = detect_provider(
+            handle.model_name,
+            openai_base_url=self.config.openai_base_url,
+            anthropic_api_key=self.config.anthropic_api_key,
+        )
         adapter = self._adapter_for(provider)
         try:
             await adapter.delete_cache(handle.cache_id)
@@ -1331,6 +1627,11 @@ class LLMRouter:
                         adapter, "supports_thinking_budget", False
                     ):
                         gen_kwargs["thinking_budget"] = thinking_budget
+                    if self.config.gemini_thinking_level is not None and (
+                        isinstance(adapter, GeminiProviderAdapter)
+                        or getattr(adapter, "supports_thinking_level", False)
+                    ):
+                        gen_kwargs["thinking_level"] = self.config.gemini_thinking_level
                     resp = await adapter.generate(**gen_kwargs)
                 except Exception as exc:
                     elapsed_s = time.monotonic() - call_t0

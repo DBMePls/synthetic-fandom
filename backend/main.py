@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
+import time
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -15,19 +18,31 @@ from backend.agents.broker import mask_node_body
 from backend.agents.llm_router import (
     LLMRouter,
     LLMRouterConfig,
+    ThinkingLevel,
     save_persisted_settings,
 )
 from backend.core.db import Database
 from backend.core.engine import SimulationEngine, TickExecutionError
 from backend.core.importer import split_manuscript_into_chapters
 from backend.core.models import (
+    CANONICAL_STAGES,
     AccountRole,
     ContentNode,
     NodeType,
     ScalePreset,
     WorkType,
 )
+from backend.core.security import (
+    AccessSecurityConfig,
+    is_ip_allowed,
+    issue_session_token,
+    validate_bind_security,
+    verify_bearer_header,
+    verify_session_token,
+)
 from backend.platforms.registry import CartridgeRegistry, get_registry
+
+_T = TypeVar("_T")
 
 
 class CreateProjectRequest(BaseModel):
@@ -141,10 +156,16 @@ class UpdateSettingsRequest(BaseModel):
     story_cache_ttl_minutes: int | None = Field(default=None, ge=1)
     gemini_discourse_thinking_budget: int | None = Field(default=None, ge=0)
     gemini_structured_thinking_budget: int | None = Field(default=None, ge=0)
+    gemini_thinking_level: ThinkingLevel | None = None
     crowd_density: Literal["compact", "standard", "bustling"] | None = None
     openai_base_url: str | None = None
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
+    anthropic_api_key: str | None = None
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(min_length=1)
 
 
 def _mask_settings(cfg: LLMRouterConfig) -> dict[str, Any]:
@@ -156,10 +177,12 @@ def _mask_settings(cfg: LLMRouterConfig) -> dict[str, Any]:
         "story_cache_ttl_minutes": cfg.story_cache_ttl_minutes,
         "gemini_discourse_thinking_budget": cfg.gemini_discourse_thinking_budget,
         "gemini_structured_thinking_budget": cfg.gemini_structured_thinking_budget,
+        "gemini_thinking_level": cfg.gemini_thinking_level,
         "crowd_density": cfg.crowd_density,
         "openai_base_url": cfg.openai_base_url,
         "has_gemini_key": bool(cfg.gemini_api_key.strip()),
         "has_openai_key": bool(cfg.openai_api_key.strip()),
+        "has_anthropic_key": bool(cfg.anthropic_api_key.strip()),
     }
 
 
@@ -224,7 +247,14 @@ def create_app(
     registry: CartridgeRegistry | None = None,
     settings_path: str | Path | None = None,
     frontend_dist_dir: str | Path | None = None,
+    security_config: AccessSecurityConfig | None = None,
 ) -> FastAPI:
+    sec_cfg = (
+        security_config
+        if security_config is not None
+        else AccessSecurityConfig.from_env()
+    )
+    validate_bind_security(sec_cfg)
     active_registry = registry if registry is not None else get_registry()
     resolved_db_path = (
         Path(db_path)
@@ -259,16 +289,211 @@ def create_app(
     def _get_engine() -> SimulationEngine:
         return SimulationEngine(_get_db(), _get_router(), registry=active_registry)
 
+    active_tasks: dict[str, asyncio.Task[Any]] = {}
+    active_run_meta: dict[str, dict[str, Any]] = {}
+
+    async def _run_project_simulation(
+        project_id: str,
+        *,
+        kind: str,
+        label: str,
+        tick_type: str,
+        coro_factory: Callable[[], Coroutine[Any, Any, _T]],
+        chapter_num: int | None = None,
+    ) -> _T:
+        existing = active_tasks.get(project_id)
+        if existing is not None and not existing.done():
+            raise HTTPException(
+                status_code=409,
+                detail="A simulation is already running for this project.",
+            )
+        task: asyncio.Task[_T] = asyncio.create_task(coro_factory())
+        active_tasks[project_id] = task
+        active_run_meta[project_id] = {
+            "kind": kind,
+            "label": label,
+            "tick_type": tick_type,
+            "started_at": time.time(),
+            "chapter_num": chapter_num,
+        }
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            if active_tasks.get(project_id) is done_task:
+                active_tasks.pop(project_id, None)
+                active_run_meta.pop(project_id, None)
+            if not done_task.cancelled():
+                try:
+                    done_task.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
+    def _build_active_simulation(
+        database: Database, project_id: str
+    ) -> dict[str, Any] | None:
+        live_task = active_tasks.get(project_id)
+        is_live = live_task is not None and not live_task.done()
+        meta = active_run_meta.get(project_id) if is_live else None
+        ticks = database.list_ticks(project_id)
+        running_tick = next((t for t in reversed(ticks) if t.status == "running"), None)
+        if not is_live and running_tick is None:
+            return None
+
+        tick_type = (
+            running_tick.tick_type
+            if running_tick is not None
+            else (meta["tick_type"] if meta else "chapter_drop")
+        )
+        if meta and meta.get("kind") == "consolidate":
+            stages = ["aftermath"]
+        else:
+            stages = list(CANONICAL_STAGES.get(tick_type, ()))
+
+        last_completed = running_tick.last_completed_stage if running_tick else ""
+        completed_count = (
+            stages.index(last_completed) + 1
+            if (last_completed and last_completed in stages)
+            else 0
+        )
+        current_stage = (
+            stages[completed_count]
+            if completed_count < len(stages)
+            else (stages[-1] if stages else "")
+        )
+        nodes_generated = (
+            len(database.list_content_nodes(project_id, tick_id=running_tick.id))
+            if running_tick is not None
+            else 0
+        )
+        if meta and meta.get("label"):
+            label = str(meta["label"])
+        elif running_tick is not None:
+            if running_tick.tick_type == "chapter_drop" and running_tick.chapter_num:
+                label = f"Simulating Chapter {running_tick.chapter_num}"
+            elif running_tick.tick_type == "time_skip":
+                delta = max(1, running_tick.sim_day - running_tick.start_sim_day)
+                label = f"Passing +{delta}d"
+            else:
+                label = "Generating community reactions"
+        else:
+            label = "Simulating…"
+
+        elapsed_seconds = (
+            max(0, int(time.time() - float(meta["started_at"])))
+            if (meta and meta.get("started_at") is not None)
+            else None
+        )
+        return {
+            "is_live": is_live,
+            "kind": meta["kind"] if meta else tick_type,
+            "label": label,
+            "tick_id": running_tick.id if running_tick is not None else None,
+            "tick_type": tick_type,
+            "chapter_num": (
+                running_tick.chapter_num
+                if running_tick is not None
+                else (meta.get("chapter_num") if meta else None)
+            ),
+            "stages": stages,
+            "last_completed_stage": last_completed,
+            "current_stage": current_stage,
+            "completed_stages_count": completed_count,
+            "total_stages": len(stages),
+            "nodes_generated": nodes_generated,
+            "elapsed_seconds": elapsed_seconds,
+        }
+
     fastapi_app = FastAPI(title="Fandom Sim")
+    cors_origins = list(
+        dict.fromkeys(
+            [
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                *sec_cfg.cors_origins,
+            ]
+        )
+    )
     fastapi_app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_origins=cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    def _is_request_authenticated(request: Request) -> bool:
+        if not sec_cfg.access_password:
+            return True
+        cookie_val = request.cookies.get(sec_cfg.cookie_name, "")
+        if verify_session_token(sec_cfg, cookie_val):
+            return True
+        auth_header = request.headers.get("authorization", "")
+        return verify_bearer_header(sec_cfg, auth_header)
+
+    @fastapi_app.middleware("http")
+    async def access_security_middleware(request: Request, call_next: Any) -> Any:
+        if sec_cfg.allowed_networks:
+            client_ip = request.client.host if request.client else ""
+            if not is_ip_allowed(client_ip, sec_cfg.allowed_networks):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Access denied: client IP not allowed."},
+                )
+
+        path = request.url.path
+        if (
+            sec_cfg.access_password
+            and request.method != "OPTIONS"
+            and (path == "/api" or path.startswith("/api/"))
+            and not path.startswith("/api/auth/")
+        ):
+            if not _is_request_authenticated(request):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Authentication required."},
+                )
+
+        return await call_next(request)
+
     fastapi_app.get("/health")(health)
+
+    @fastapi_app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        required = bool(sec_cfg.access_password)
+        return {
+            "auth_required": required,
+            "authenticated": (not required) or _is_request_authenticated(request),
+        }
+
+    @fastapi_app.post("/api/auth/login")
+    def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not sec_cfg.access_password:
+            return {"auth_required": False, "authenticated": True}
+        import hmac as _hmac
+
+        if not _hmac.compare_digest(req.password, sec_cfg.access_password):
+            raise HTTPException(status_code=401, detail="Invalid password.")
+        token = issue_session_token(sec_cfg)
+        response.set_cookie(
+            key=sec_cfg.cookie_name,
+            value=token,
+            max_age=sec_cfg.session_ttl_seconds,
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https"),
+            path="/",
+        )
+        return {"auth_required": True, "authenticated": True}
+
+    @fastapi_app.post("/api/auth/logout")
+    def auth_logout(response: Response) -> dict[str, Any]:
+        response.delete_cookie(key=sec_cfg.cookie_name, path="/")
+        return {
+            "auth_required": bool(sec_cfg.access_password),
+            "authenticated": not bool(sec_cfg.access_password),
+        }
 
     @fastapi_app.get("/api/platforms")
     def list_platforms() -> list[dict[str, Any]]:
@@ -329,6 +554,21 @@ def create_app(
             "ticks": [t.model_dump() for t in database.list_ticks(project_id)],
             "human_accounts": human_accounts,
             "pending_aftermath_count": pending_aftermath_count,
+            "active_simulation": _build_active_simulation(database, project_id),
+        }
+
+    @fastapi_app.get("/api/projects/{project_id}/status")
+    def get_project_status(project_id: str) -> dict[str, Any]:
+        database = _get_db()
+        if database.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        ticks = database.list_ticks(project_id)
+        return {
+            "active_simulation": _build_active_simulation(database, project_id),
+            "latest_tick": ticks[-1].model_dump() if ticks else None,
+            "pending_aftermath_count": len(
+                database.list_pending_aftermath_ticks(project_id)
+            ),
         }
 
     @fastapi_app.patch("/api/projects/{project_id}")
@@ -366,17 +606,26 @@ def create_app(
     @fastapi_app.post("/api/projects/{project_id}/chapters", status_code=201)
     async def upload_chapter(project_id: str, req: ChapterDropRequest) -> dict[str, Any]:
         database = _get_db()
-        if database.get_project(project_id) is None:
+        proj_before = database.get_project(project_id)
+        if proj_before is None:
             raise HTTPException(status_code=404, detail="Project not found")
         engine = _get_engine()
+        next_ch = proj_before.last_chapter_num + 1
         try:
-            tick = await engine.run_chapter_drop(
+            tick = await _run_project_simulation(
                 project_id,
-                title=req.title,
-                raw_text=req.raw_text,
-                author_note=req.author_note,
-                days_since_last_chapter_override=req.days_since_last_chapter_override,
-                advance_clock=req.advance_clock,
+                kind="chapter_drop",
+                label=f"Simulating Chapter {next_ch}: {req.title}",
+                tick_type="chapter_drop",
+                chapter_num=next_ch,
+                coro_factory=lambda: engine.run_chapter_drop(
+                    project_id,
+                    title=req.title,
+                    raw_text=req.raw_text,
+                    author_note=req.author_note,
+                    days_since_last_chapter_override=req.days_since_last_chapter_override,
+                    advance_clock=req.advance_clock,
+                ),
             )
         except TickExecutionError as exc:
             raise HTTPException(
@@ -538,13 +787,31 @@ def create_app(
         database = _get_db()
         engine = _get_engine()
         try:
-            result = await engine.publish_draft(
-                project_id,
-                draft_id,
-                simulate=req.simulate,
-                days_since_last_chapter_override=req.days_since_last_chapter_override,
-                advance_clock=req.advance_clock,
-            )
+            if req.simulate:
+                proj_before = database.get_project(project_id)
+                next_ch = (proj_before.last_chapter_num + 1) if proj_before else None
+                result = await _run_project_simulation(
+                    project_id,
+                    kind="chapter_drop",
+                    label=f"Publishing Chapter {next_ch}" if next_ch else "Publishing draft",
+                    tick_type="chapter_drop",
+                    chapter_num=next_ch,
+                    coro_factory=lambda: engine.publish_draft(
+                        project_id,
+                        draft_id,
+                        simulate=req.simulate,
+                        days_since_last_chapter_override=req.days_since_last_chapter_override,
+                        advance_clock=req.advance_clock,
+                    ),
+                )
+            else:
+                result = await engine.publish_draft(
+                    project_id,
+                    draft_id,
+                    simulate=req.simulate,
+                    days_since_last_chapter_override=req.days_since_last_chapter_override,
+                    advance_clock=req.advance_clock,
+                )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -572,10 +839,16 @@ def create_app(
         database = _get_db()
         engine = _get_engine()
         try:
-            result = await engine.publish_drafts_post_canon(
+            result = await _run_project_simulation(
                 project_id,
-                draft_ids=req.draft_ids,
-                days_between_chapters=req.days_between_chapters,
+                kind="post_canon",
+                label="Publishing Post-Canon batch",
+                tick_type="chapter_drop",
+                coro_factory=lambda: engine.publish_drafts_post_canon(
+                    project_id,
+                    draft_ids=req.draft_ids,
+                    days_between_chapters=req.days_between_chapters,
+                ),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -615,7 +888,14 @@ def create_app(
             raise HTTPException(status_code=404, detail="Tick not found")
         engine = _get_engine()
         try:
-            resumed = await engine.resume_tick(tick_id)
+            resumed = await _run_project_simulation(
+                project_id,
+                kind="resume",
+                label=f"Resuming {tick.tick_type.replace('_', ' ')}",
+                tick_type=tick.tick_type,
+                chapter_num=tick.chapter_num,
+                coro_factory=lambda: engine.resume_tick(tick_id),
+            )
         except TickExecutionError as exc:
             raise HTTPException(
                 status_code=500,
@@ -781,7 +1061,15 @@ def create_app(
             raise HTTPException(status_code=404, detail="Project not found")
         engine = _get_engine()
         try:
-            tick = await engine.run_time_skip(project_id, delta_days=req.delta_days)
+            tick = await _run_project_simulation(
+                project_id,
+                kind="time_skip",
+                label=f"Passing +{req.delta_days}d",
+                tick_type="time_skip",
+                coro_factory=lambda: engine.run_time_skip(
+                    project_id, delta_days=req.delta_days
+                ),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except TickExecutionError as exc:
@@ -829,17 +1117,23 @@ def create_app(
             raise HTTPException(status_code=404, detail="Project not found")
         engine = _get_engine()
         try:
-            tick = await engine.run_human_intervention(
+            tick = await _run_project_simulation(
                 project_id,
-                author_id=req.author_id,
-                platform_id=req.platform_id,
-                space_id=req.space_id,
-                node_type=req.node_type,
-                body=req.body,
-                title=req.title,
-                parent_id=req.parent_id,
-                quoted_node_id=req.quoted_node_id,
-                force_aftermath=req.force_aftermath,
+                kind="human_intervention",
+                label="Generating community reactions",
+                tick_type="human_intervention",
+                coro_factory=lambda: engine.run_human_intervention(
+                    project_id,
+                    author_id=req.author_id,
+                    platform_id=req.platform_id,
+                    space_id=req.space_id,
+                    node_type=req.node_type,
+                    body=req.body,
+                    title=req.title,
+                    parent_id=req.parent_id,
+                    quoted_node_id=req.quoted_node_id,
+                    force_aftermath=req.force_aftermath,
+                ),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -867,7 +1161,13 @@ def create_app(
         if database.get_project(project_id) is None:
             raise HTTPException(status_code=404, detail="Project not found")
         engine = _get_engine()
-        tick = await engine.consolidate_pending_aftermath(project_id)
+        tick = await _run_project_simulation(
+            project_id,
+            kind="consolidate",
+            label="Consolidating community aftermath",
+            tick_type="chapter_drop",
+            coro_factory=lambda: engine.consolidate_pending_aftermath(project_id),
+        )
         zg = database.get_zeitgeist(project_id)
         return {
             "consolidated": tick is not None,

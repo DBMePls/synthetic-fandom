@@ -330,6 +330,7 @@ export interface UserRelationship {
 }
 
 export type CrowdDensity = "compact" | "standard" | "bustling";
+export type ThinkingLevel = "minimal" | "low" | "medium" | "high";
 
 export interface SettingsResponse {
   cache_story_model: string;
@@ -339,10 +340,12 @@ export interface SettingsResponse {
   story_cache_ttl_minutes: number;
   gemini_discourse_thinking_budget: number | null;
   gemini_structured_thinking_budget: number | null;
+  gemini_thinking_level: ThinkingLevel | null;
   crowd_density: CrowdDensity;
   openai_base_url: string;
   has_gemini_key: boolean;
   has_openai_key: boolean;
+  has_anthropic_key: boolean;
 }
 
 export interface UpdateSettingsInput {
@@ -353,10 +356,17 @@ export interface UpdateSettingsInput {
   story_cache_ttl_minutes?: number;
   gemini_discourse_thinking_budget?: number | null;
   gemini_structured_thinking_budget?: number | null;
+  gemini_thinking_level?: ThinkingLevel | null;
   crowd_density?: CrowdDensity;
   openai_base_url?: string;
   gemini_api_key?: string;
   openai_api_key?: string;
+  anthropic_api_key?: string;
+}
+
+export interface AuthStatusResponse {
+  auth_required: boolean;
+  authenticated: boolean;
 }
 
 export interface CreateBurnerInput {
@@ -423,6 +433,28 @@ export interface TimeSkipResponse {
   tick: SimulationTick;
 }
 
+export interface ActiveSimulationStatus {
+  is_live: boolean;
+  kind: string;
+  label: string;
+  tick_id: string | null;
+  tick_type: string;
+  chapter_num: number | null;
+  stages: string[];
+  last_completed_stage: string;
+  current_stage: string;
+  completed_stages_count: number;
+  total_stages: number;
+  nodes_generated: number;
+  elapsed_seconds: number | null;
+}
+
+export interface ProjectStatusResponse {
+  active_simulation: ActiveSimulationStatus | null;
+  latest_tick: SimulationTick | null;
+  pending_aftermath_count: number;
+}
+
 export interface ProjectDetailResponse {
   project: Project;
   spaces: Space[];
@@ -433,6 +465,7 @@ export interface ProjectDetailResponse {
   ticks: SimulationTick[];
   human_accounts: User[];
   pending_aftermath_count: number;
+  active_simulation: ActiveSimulationStatus | null;
 }
 
 export interface ChapterDropResponse {
@@ -483,6 +516,7 @@ export const API_BASE_URL = (
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    credentials: "include",
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -518,6 +552,29 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function fetchPlatforms(): Promise<PlatformDescriptor[]> {
   return requestJson<PlatformDescriptor[]>("/api/platforms");
+}
+
+export function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  return requestJson<AuthStatusResponse>("/api/auth/status");
+}
+
+export function loginWithPassword(password: string): Promise<AuthStatusResponse> {
+  return requestJson<AuthStatusResponse>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+}
+
+export function logoutSession(): Promise<AuthStatusResponse> {
+  return requestJson<AuthStatusResponse>("/api/auth/logout", {
+    method: "POST",
+  });
+}
+
+export function fetchProjectStatus(
+  projectId: string
+): Promise<ProjectStatusResponse> {
+  return requestJson<ProjectStatusResponse>(`/api/projects/${projectId}/status`);
 }
 
 export function fetchProjects(): Promise<Project[]> {

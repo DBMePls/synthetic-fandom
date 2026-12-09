@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.agents.broker import REMOVED_PLACEHOLDER
@@ -361,3 +362,204 @@ def test_launcher_port_and_frozen_registry_fallback(monkeypatch: Any) -> None:
     monkeypatch.setattr(pkgutil, "iter_modules", lambda _path: [])
     reg = discover_default_cartridges()
     assert set(reg.list_ids()) >= {"pwitter", "veddit"}
+
+
+def test_active_simulation_status_conflict_guard_and_refresh_survival(tmp_path: Path) -> None:
+    import asyncio
+
+    import httpx
+
+    gate_entered = asyncio.Event()
+    gate_release = asyncio.Event()
+
+    class _GatedAdapter(_FullEngineMockAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self._gated_once = False
+
+        async def generate(self, **kwargs: Any) -> Any:
+            rm = kwargs.get("response_model")
+            if not self._gated_once and rm is not None and rm.__name__ == "_SpawnCohortResponse":
+                self._gated_once = True
+                gate_entered.set()
+                await gate_release.wait()
+            return await super().generate(**kwargs)
+
+    db_path = tmp_path / "refresh_survival.db"
+    router = LLMRouter(
+        LLMRouterConfig(min_explicit_cache_tokens=1000, retry_base_delay_seconds=0.0),
+        gemini_adapter=_GatedAdapter(),
+    )
+    app = create_app(db_path=db_path, router=router)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            proj = (
+                await client.post(
+                    "/api/projects",
+                    json={"title": "Refresh Story", "work_type": "original", "scale_preset": "niche"},
+                )
+            ).json()
+            pid = proj["id"]
+
+            # Start chapter drop and pause mid-tick at spawn
+            ch_task = asyncio.create_task(
+                client.post(
+                    f"/api/projects/{pid}/chapters",
+                    json={"title": "Ch 1", "raw_text": "Prose for refresh test."},
+                )
+            )
+            await asyncio.wait_for(gate_entered.wait(), timeout=5.0)
+
+            # Status and project detail both report live active_simulation
+            st = (await client.get(f"/api/projects/{pid}/status")).json()
+            assert st["active_simulation"] is not None
+            assert st["active_simulation"]["is_live"] is True
+            assert st["active_simulation"]["tick_type"] == "chapter_drop"
+            assert st["active_simulation"]["total_stages"] == 11
+
+            det = (await client.get(f"/api/projects/{pid}")).json()
+            assert det["active_simulation"] is not None
+            assert det["active_simulation"]["is_live"] is True
+
+            # Overlapping simulation request returns 409 Conflict
+            conflict = await client.post(
+                f"/api/projects/{pid}/time-skip", json={"delta_days": 7}
+            )
+            assert conflict.status_code == 409
+
+            # Simulate browser refresh cancelling the original HTTP request
+            ch_task.cancel()
+            try:
+                await ch_task
+            except asyncio.CancelledError:
+                pass
+
+            # Release gate -> shielded background task finishes cleanly anyway
+            gate_release.set()
+            for _ in range(50):
+                st_after = (await client.get(f"/api/projects/{pid}/status")).json()
+                if st_after["active_simulation"] is None:
+                    break
+                await asyncio.sleep(0.05)
+
+            assert st_after["active_simulation"] is None
+            assert st_after["latest_tick"] is not None
+            assert st_after["latest_tick"]["status"] == "completed"
+
+            # Orphaned running tick in DB (no live task) reports is_live=False for Resume UI
+            db = Database(db_path)
+            db.create_tick(
+                pid, "time_skip", start_sim_day=1, sim_day=8, chapter_num=None
+            )
+            st_orphan = (await client.get(f"/api/projects/{pid}/status")).json()
+            assert st_orphan["active_simulation"] is not None
+            assert st_orphan["active_simulation"]["is_live"] is False
+            assert st_orphan["active_simulation"]["tick_type"] == "time_skip"
+
+    asyncio.run(_run())
+
+
+def test_security_fail_safe_non_loopback_bind(tmp_path: Path) -> None:
+    from backend.core.security import (
+        AccessSecurityConfig,
+        parse_allowed_networks,
+        validate_bind_security,
+    )
+
+    # Non-loopback host with neither IP allowlist nor password refuses to start
+    unsafe = AccessSecurityConfig(host="0.0.0.0", port=8000)
+    with pytest.raises(RuntimeError, match="Refusing to bind"):
+        validate_bind_security(unsafe)
+    with pytest.raises(RuntimeError, match="Refusing to bind"):
+        create_app(db_path=tmp_path / "unsafe.db", security_config=unsafe)
+
+    # Loopback is allowed without extra config
+    validate_bind_security(AccessSecurityConfig(host="127.0.0.1"))
+    validate_bind_security(AccessSecurityConfig(host="localhost"))
+
+    # Non-loopback with CIDR allowlist OR password is allowed
+    validate_bind_security(
+        AccessSecurityConfig(
+            host="0.0.0.0",
+            allowed_networks=parse_allowed_networks("127.0.0.1/32,192.168.1.0/24"),
+        )
+    )
+    validate_bind_security(AccessSecurityConfig(host="0.0.0.0", access_password="secret"))
+
+
+def test_security_cidr_ip_allowlist_and_password_auth_middleware(tmp_path: Path) -> None:
+    from backend.core.security import AccessSecurityConfig, parse_allowed_networks
+
+    # 1. CIDR IP allowlist blocks non-matching client IPs with 403
+    sec_ip = AccessSecurityConfig(
+        host="0.0.0.0",
+        allowed_networks=parse_allowed_networks("192.168.10.0/24"),
+    )
+    app_ip = create_app(
+        db_path=tmp_path / "ip_only.db",
+        router=LLMRouter(LLMRouterConfig(), gemini_adapter=_FullEngineMockAdapter()),
+        security_config=sec_ip,
+    )
+    with TestClient(app_ip, client=("10.0.0.5", 50000)) as blocked_client:
+        assert blocked_client.get("/health").status_code == 403
+        assert blocked_client.get("/api/projects").status_code == 403
+
+    with TestClient(app_ip, client=("192.168.10.42", 50000)) as allowed_client:
+        assert allowed_client.get("/health").status_code == 200
+        assert allowed_client.get("/api/projects").status_code == 200
+
+    # 2. Password auth middleware + HttpOnly cookie + Bearer token + Anthropic key masking
+    sec_pw = AccessSecurityConfig(
+        host="0.0.0.0",
+        allowed_networks=parse_allowed_networks("127.0.0.1/32"),
+        access_password="super-secret-pass",
+    )
+    app_pw = create_app(
+        db_path=tmp_path / "pw_auth.db",
+        router=LLMRouter(LLMRouterConfig(), gemini_adapter=_FullEngineMockAdapter()),
+        security_config=sec_pw,
+    )
+    with TestClient(app_pw, client=("127.0.0.1", 50000)) as client:
+        # /health and /api/auth/status remain accessible
+        assert client.get("/health").status_code == 200
+        st = client.get("/api/auth/status").json()
+        assert st == {"auth_required": True, "authenticated": False}
+
+        # Unauthenticated /api/* returns 401
+        assert client.get("/api/projects").status_code == 401
+
+        # Wrong password -> 401
+        assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+
+        # Bearer token works directly
+        bearer_res = client.get(
+            "/api/projects", headers={"Authorization": "Bearer super-secret-pass"}
+        )
+        assert bearer_res.status_code == 200
+
+        # Correct login sets HttpOnly cookie -> subsequent /api/* calls succeed
+        login_res = client.post("/api/auth/login", json={"password": "super-secret-pass"})
+        assert login_res.status_code == 200
+        assert login_res.json() == {"auth_required": True, "authenticated": True}
+        assert "httponly" in login_res.headers.get("set-cookie", "").lower()
+
+        assert client.get("/api/projects").status_code == 200
+        assert client.get("/api/auth/status").json()["authenticated"] is True
+
+        # Settings masks anthropic_api_key cleanly
+        upd = client.put(
+            "/api/settings",
+            json={"anthropic_api_key": "sk-ant-secret-123", "gemini_thinking_level": "low"},
+        )
+        assert upd.status_code == 200
+        body = upd.json()
+        assert body["has_anthropic_key"] is True
+        assert body["gemini_thinking_level"] == "low"
+        assert "sk-ant-secret-123" not in str(body)
+
+        # Logout clears cookie -> /api/projects returns 401 again
+        out = client.post("/api/auth/logout")
+        assert out.status_code == 200
+        assert client.get("/api/projects").status_code == 401

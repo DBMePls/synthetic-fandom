@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Lock } from "lucide-react";
 import {
   ApiError,
   consolidateAftermath,
@@ -10,12 +11,15 @@ import {
   deleteLatestChapter,
   deleteProject,
   engageNode,
+  fetchAuthStatus,
   fetchFeed,
   fetchPlatforms,
   fetchProjectDetail,
+  fetchProjectStatus,
   fetchProjects,
   fetchRelationships,
   fetchUsers,
+  loginWithPassword,
   postIntervention,
   previewSplitManuscript,
   publishChapterSilent,
@@ -28,6 +32,7 @@ import {
   updateDraft,
   updateProject,
   uploadChapter,
+  type ActiveSimulationStatus,
   type ChapterDropInput,
   type ContentNodeMetrics,
   type CreateBurnerInput,
@@ -49,6 +54,7 @@ import {
 } from "./api/client";
 import { ChapterDrawer } from "./components/ChapterDrawer";
 import { SettingsModal } from "./components/SettingsModal";
+import { SimulationProgressBar } from "./components/SimulationProgressBar";
 import { WorldClockHeader } from "./components/WorldClockHeader";
 import { ZeitgeistInspector } from "./components/ZeitgeistInspector";
 import { getPlatformView } from "./platforms";
@@ -76,12 +82,37 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [authStatus, setAuthStatus] = useState<"checking" | "required" | "authenticated">(
+    "checking"
+  );
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [activeSimulation, setActiveSimulation] = useState<ActiveSimulationStatus | null>(
+    null
+  );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [failedTick, setFailedTick] = useState<{
     tickId: string;
     stage?: string;
     message?: string;
   } | null>(null);
+
+  const prevLiveRef = useRef(false);
+  const lastProgressKeyRef = useRef("");
+
+  const selectProject = useCallback((projectId: string) => {
+    setSelectedProjectId(projectId);
+    try {
+      if (projectId) {
+        window.localStorage.setItem("fandom_sim_selected_project_id", projectId);
+      } else {
+        window.localStorage.removeItem("fandom_sim_selected_project_id");
+      }
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+  }, []);
 
   const loadWorkspace = useCallback(
     async (projectId: string, platformId: string, tickId: string) => {
@@ -103,6 +134,7 @@ export function App() {
           fetchRelationships(projectId),
         ]);
         setDetail(projDetail);
+        setActiveSimulation(projDetail.active_simulation ?? null);
         setFeedNodes(nodes);
         setUsers(simUsers);
         setRelationships(rels);
@@ -113,37 +145,63 @@ export function App() {
     []
   );
 
+  const bootstrapApp = useCallback(async () => {
+    try {
+      const [plats, projs] = await Promise.all([fetchPlatforms(), fetchProjects()]);
+      setPlatforms(plats);
+      setProjects(projs);
+      if (plats.length > 0) {
+        const validSet = new Set(plats.map((p) => p.platform_id));
+        const parsed = parseRouteHash(window.location.hash, validSet);
+        const initialRoute: AppRoute = parsed ?? {
+          platformId: plats[0].platform_id,
+          view: "feed",
+        };
+        setRoute(initialRoute);
+        const existingDepth =
+          typeof window.history.state?.appDepth === "number"
+            ? window.history.state.appDepth
+            : 0;
+        window.history.replaceState(
+          { appDepth: existingDepth },
+          "",
+          formatRouteHash(initialRoute)
+        );
+      }
+      if (projs.length > 0) {
+        let savedId = "";
+        try {
+          savedId = window.localStorage.getItem("fandom_sim_selected_project_id") ?? "";
+        } catch {
+          savedId = "";
+        }
+        const matched = projs.find((p) => p.id === savedId);
+        selectProject(matched ? matched.id : projs[0].id);
+      } else {
+        setDrawerInitialNew(true);
+        setChapterDrawerOpen(true);
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error
+          ? `Backend unreachable: ${err.message}`
+          : "Failed to connect to backend"
+      );
+    }
+  }, [selectProject]);
+
   useEffect(() => {
-    async function bootstrap() {
+    async function initAuthAndBootstrap() {
       try {
-        const [plats, projs] = await Promise.all([fetchPlatforms(), fetchProjects()]);
-        setPlatforms(plats);
-        setProjects(projs);
-        if (plats.length > 0) {
-          const validSet = new Set(plats.map((p) => p.platform_id));
-          const parsed = parseRouteHash(window.location.hash, validSet);
-          const initialRoute: AppRoute = parsed ?? {
-            platformId: plats[0].platform_id,
-            view: "feed",
-          };
-          setRoute(initialRoute);
-          const existingDepth =
-            typeof window.history.state?.appDepth === "number"
-              ? window.history.state.appDepth
-              : 0;
-          window.history.replaceState(
-            { appDepth: existingDepth },
-            "",
-            formatRouteHash(initialRoute)
-          );
+        const auth = await fetchAuthStatus();
+        if (auth.auth_required && !auth.authenticated) {
+          setAuthStatus("required");
+          return;
         }
-        if (projs.length > 0) {
-          setSelectedProjectId(projs[0].id);
-        } else {
-          setDrawerInitialNew(true);
-          setChapterDrawerOpen(true);
-        }
+        setAuthStatus("authenticated");
+        await bootstrapApp();
       } catch (err) {
+        setAuthStatus("authenticated");
         setErrorBanner(
           err instanceof Error
             ? `Backend unreachable: ${err.message}`
@@ -151,14 +209,120 @@ export function App() {
         );
       }
     }
-    void bootstrap();
-  }, []);
+    void initAuthAndBootstrap();
+  }, [bootstrapApp]);
+
+  async function handleLoginSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!loginPassword.trim()) return;
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await loginWithPassword(loginPassword);
+      if (res.authenticated) {
+        setLoginPassword("");
+        setAuthStatus("authenticated");
+        await bootstrapApp();
+      } else {
+        setLoginError("Invalid password.");
+      }
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setLoginBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (selectedProjectId && activePlatformId) {
       void loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
     }
   }, [selectedProjectId, activePlatformId, selectedTickId, loadWorkspace]);
+
+  const isLiveSimulating = Boolean(activeSimulation?.is_live);
+  const effectiveBusy = busy || isLiveSimulating;
+
+  useEffect(() => {
+    if (!selectedProjectId || (!busy && !isLiveSimulating)) {
+      prevLiveRef.current = false;
+      lastProgressKeyRef.current = "";
+      return;
+    }
+
+    let cancelled = false;
+    async function pollStatus() {
+      try {
+        const res = await fetchProjectStatus(selectedProjectId);
+        if (cancelled) return;
+        const sim = res.active_simulation ?? null;
+        setActiveSimulation(sim);
+
+        if (sim?.is_live) {
+          prevLiveRef.current = true;
+          const progressKey = `${sim.tick_id ?? ""}:${sim.last_completed_stage}:${sim.nodes_generated}`;
+          if (
+            progressKey !== lastProgressKeyRef.current &&
+            sim.nodes_generated > 0 &&
+            activePlatformId
+          ) {
+            lastProgressKeyRef.current = progressKey;
+            try {
+              const latestNodes = await fetchFeed(selectedProjectId, {
+                platform_id: activePlatformId,
+                tick_id: selectedTickId || undefined,
+              });
+              if (!cancelled) {
+                setFeedNodes(latestNodes);
+              }
+            } catch {
+              // Ignore transient feed refresh errors while polling
+            }
+          }
+        } else if (prevLiveRef.current) {
+          prevLiveRef.current = false;
+          lastProgressKeyRef.current = "";
+          if (res.latest_tick?.status === "failed") {
+            setFailedTick({
+              tickId: res.latest_tick.id,
+              stage: res.latest_tick.last_completed_stage,
+              message: res.latest_tick.metadata.errors?.[0] ?? "Simulation failed",
+            });
+            setErrorBanner(
+              res.latest_tick.metadata.errors?.[0] ??
+                "Simulation stopped with an error. You can resume it."
+            );
+          }
+          const updatedList = await fetchProjects();
+          if (!cancelled) {
+            setProjects(updatedList);
+            await loadWorkspace(selectedProjectId, activePlatformId, selectedTickId);
+          }
+        }
+      } catch {
+        // Ignore transient network errors while polling
+      }
+    }
+
+    const initTimer = window.setTimeout(() => {
+      void pollStatus();
+    }, 300);
+    const intervalId = window.setInterval(() => {
+      void pollStatus();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [
+    selectedProjectId,
+    activePlatformId,
+    selectedTickId,
+    busy,
+    isLiveSimulating,
+    loadWorkspace,
+  ]);
 
   useEffect(() => {
     if (platforms.length === 0) return;
@@ -183,7 +347,7 @@ export function App() {
       const created = await createProject(input);
       const updatedList = await fetchProjects();
       setProjects(updatedList);
-      setSelectedProjectId(created.id);
+      selectProject(created.id);
       setSelectedTickId("");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to create project");
@@ -346,9 +510,9 @@ export function App() {
       setSelectedTickId("");
       setFailedTick(null);
       if (updatedList.length > 0) {
-        setSelectedProjectId(updatedList[0].id);
+        selectProject(updatedList[0].id);
       } else {
-        setSelectedProjectId("");
+        selectProject("");
         setDetail(null);
         setFeedNodes([]);
         setUsers([]);
@@ -665,6 +829,43 @@ export function App() {
         ? "bg-[#0B1416]"
         : "bg-zinc-950";
 
+  if (authStatus === "required") {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-zinc-950 p-4 text-zinc-100">
+        <form
+          onSubmit={handleLoginSubmit}
+          className="w-full max-w-xs space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/90 p-6 shadow-2xl"
+        >
+          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <Lock className="h-4 w-4 text-indigo-400" />
+            <span>Access Password Required</span>
+          </div>
+          {loginError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+              {loginError}
+            </div>
+          )}
+          <input
+            type="password"
+            value={loginPassword}
+            onChange={(e) => setLoginPassword(e.target.value)}
+            placeholder="Enter password"
+            autoFocus
+            autoComplete="current-password"
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={loginBusy || !loginPassword.trim()}
+            className="w-full rounded-lg bg-indigo-600 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+          >
+            {loginBusy ? "Signing in…" : "Sign In"}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className={`flex h-screen w-screen flex-col overflow-hidden ${canvasBg} text-zinc-100`}>
       <WorldClockHeader
@@ -674,9 +875,9 @@ export function App() {
         activePlatformId={activePlatformId}
         pendingAftermathCount={detail?.pending_aftermath_count ?? 0}
         hasFailedTick={hasFailedTick}
-        busy={busy}
+        busy={effectiveBusy}
         onSelectProject={(id) => {
-          setSelectedProjectId(id);
+          selectProject(id);
           setSelectedTickId("");
           setFailedTick(null);
           if (route.platformId) {
@@ -698,6 +899,12 @@ export function App() {
         onTimeSkip={handleTimeSkip}
         onConsolidate={handleConsolidate}
         onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <SimulationProgressBar
+        activeSimulation={activeSimulation}
+        busy={effectiveBusy}
+        onResumeTick={handleResumeTick}
       />
 
       {errorBanner && (
@@ -747,7 +954,7 @@ export function App() {
             selectedTickId={selectedTickId}
             onSelectTick={setSelectedTickId}
             humanAccounts={detail.human_accounts ?? []}
-            busy={busy}
+            busy={effectiveBusy}
             route={route}
             onNavigate={handleNavigate}
             onGoBack={handleGoBack}
@@ -770,10 +977,10 @@ export function App() {
         drafts={detail?.drafts ?? []}
         failedTick={failedTick}
         latestFailedTick={latestFailedTick}
-        busy={busy}
+        busy={effectiveBusy}
         onClose={() => setChapterDrawerOpen(false)}
         onSelectProject={(id) => {
-          setSelectedProjectId(id);
+          selectProject(id);
           setSelectedTickId("");
           setFailedTick(null);
           if (route.platformId) {

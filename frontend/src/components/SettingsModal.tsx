@@ -5,6 +5,7 @@ import {
   updateSettings,
   type CrowdDensity,
   type SettingsResponse,
+  type ThinkingLevel,
   type UpdateSettingsInput,
 } from "../api/client";
 
@@ -26,12 +27,15 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
   const [cacheTtlMinutes, setCacheTtlMinutes] = useState("20");
   const [discourseThinking, setDiscourseThinking] = useState("0");
   const [structuredThinking, setStructuredThinking] = useState("");
+  const [thinkingLevel, setThinkingLevel] = useState<string>("");
   const [crowdDensity, setCrowdDensity] = useState<CrowdDensity>("standard");
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState("");
   const [hasGeminiKey, setHasGeminiKey] = useState(false);
   const [hasOpenaiKey, setHasOpenaiKey] = useState(false);
+  const [hasAnthropicKey, setHasAnthropicKey] = useState(false);
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
+  const [anthropicApiKey, setAnthropicApiKey] = useState("");
 
   function hydrate(s: SettingsResponse) {
     setCacheStoryModel(s.cache_story_model);
@@ -49,12 +53,15 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
         ? String(s.gemini_structured_thinking_budget)
         : ""
     );
+    setThinkingLevel(s.gemini_thinking_level ?? "");
     setCrowdDensity(s.crowd_density ?? "standard");
     setOpenaiBaseUrl(s.openai_base_url);
     setHasGeminiKey(s.has_gemini_key);
     setHasOpenaiKey(s.has_openai_key);
+    setHasAnthropicKey(s.has_anthropic_key);
     setGeminiApiKey("");
     setOpenaiApiKey("");
+    setAnthropicApiKey("");
   }
 
   useEffect(() => {
@@ -98,6 +105,8 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
           discourseThinking.trim() === "" ? null : Math.max(0, Number(discourseThinking)),
         gemini_structured_thinking_budget:
           structuredThinking.trim() === "" ? null : Math.max(0, Number(structuredThinking)),
+        gemini_thinking_level:
+          thinkingLevel.trim() === "" ? null : (thinkingLevel.trim() as ThinkingLevel),
         crowd_density: crowdDensity,
         openai_base_url: openaiBaseUrl.trim(),
       };
@@ -106,6 +115,9 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
       }
       if (openaiApiKey.trim()) {
         payload.openai_api_key = openaiApiKey.trim();
+      }
+      if (anthropicApiKey.trim()) {
+        payload.anthropic_api_key = anthropicApiKey.trim();
       }
       const updated = await updateSettings(payload);
       hydrate(updated);
@@ -243,6 +255,23 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
 
                 <label className="col-span-2 block">
                   <span className="text-slate-300">
+                    Gemini Thinking Level (optional, overrides budget on Gemini 4+)
+                  </span>
+                  <select
+                    value={thinkingLevel}
+                    onChange={(e) => setThinkingLevel(e.target.value)}
+                    className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="">Unset (use numeric budget)</option>
+                    <option value="minimal">Minimal</option>
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                  </select>
+                </label>
+
+                <label className="col-span-2 block">
+                  <span className="text-slate-300">
                     Crowd Density (Batched Background Replies)
                   </span>
                   <select
@@ -282,6 +311,15 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                     >
                       OpenAI: {hasOpenaiKey ? "Configured" : "Unset"}
                     </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-medium ${
+                        hasAnthropicKey
+                          ? "bg-emerald-950/80 text-emerald-300"
+                          : "bg-slate-800 text-slate-400"
+                      }`}
+                    >
+                      Anthropic: {hasAnthropicKey ? "Configured" : "Unset"}
+                    </span>
                   </div>
                 </div>
 
@@ -316,6 +354,18 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                       value={openaiApiKey}
                       onChange={(e) => setOpenaiApiKey(e.target.value)}
                       placeholder="Leave blank to keep current"
+                      autoComplete="off"
+                      className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    />
+                  </label>
+
+                  <label className="col-span-2 block">
+                    <span className="text-slate-300">Update Anthropic API Key</span>
+                    <input
+                      type="password"
+                      value={anthropicApiKey}
+                      onChange={(e) => setAnthropicApiKey(e.target.value)}
+                      placeholder="Leave blank to keep current (sk-ant-...)"
                       autoComplete="off"
                       className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
                     />
