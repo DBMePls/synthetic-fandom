@@ -51,6 +51,7 @@ jobs:
         run: |
           npm ci
           npm run build
+          node -e "const fs=require('fs'); for (const f of ['dist/favicon.ico','dist/favicon-32x32.png','dist/apple-touch-icon.png','dist/icon-512.png']) { if (!fs.existsSync(f)) throw new Error('Missing ' + f); }"
 
       - uses: actions/setup-python@v5
         with:
@@ -67,6 +68,7 @@ jobs:
         shell: pwsh
         run: |
           pyinstaller --onedir --name synthetic-fandom --noconfirm --clean `
+            --icon "frontend/public/favicon.ico" `
             --add-data "frontend/dist;frontend/dist" `
             --collect-submodules backend.platforms `
             --collect-submodules uvicorn `

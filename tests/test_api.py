@@ -343,6 +343,20 @@ def test_spa_static_serving_and_api_404_isolation(tmp_path: Path) -> None:
     assert asset_resp.status_code == 200
     assert "console.log('ok')" in asset_resp.text
 
+    # Static root icons from frontend/public/ -> frontend/dist/ are served directly
+    ico_bytes = b"\x00\x00\x01\x00dummy-ico"
+    png_bytes = b"\x89PNG\r\n\x1a\ndummy-png"
+    (dist_dir / "favicon.ico").write_bytes(ico_bytes)
+    (dist_dir / "favicon-32x32.png").write_bytes(png_bytes)
+
+    ico_resp = client.get("/favicon.ico")
+    assert ico_resp.status_code == 200
+    assert ico_resp.content == ico_bytes
+
+    png_resp = client.get("/favicon-32x32.png")
+    assert png_resp.status_code == 200
+    assert png_resp.content == png_bytes
+
     api_404 = client.get("/api/nonexistent-endpoint")
     assert api_404.status_code == 404
     assert "SPA" not in api_404.text
