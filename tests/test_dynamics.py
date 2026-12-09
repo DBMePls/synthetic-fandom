@@ -113,7 +113,7 @@ def test_manage_active_cast_sim_only_rotation_and_reawakening() -> None:
         User(id="sys", project_id="p1", handle="system", display_name="System", account_role="system"),
         User(id="auth", project_id="p1", handle="author", display_name="Author", account_role="human_author"),
     ]
-    for i in range(40):
+    for i in range(50):
         users.append(make_sim_user("p1", f"active_{i}", user_id=f"a_{i}"))
     for i in range(10):
         u = make_sim_user("p1", f"dormant_{i}", user_id=f"d_{i}")
@@ -129,8 +129,8 @@ def test_manage_active_cast_sim_only_rotation_and_reawakening() -> None:
     )
     assert "sys" not in res.rotated_dormant_ids
     assert "auth" not in res.rotated_dormant_ids
-    assert res.target_soft_cap == 34
-    assert len(res.rotated_dormant_ids) >= 6
+    assert res.target_soft_cap == 40
+    assert len(res.rotated_dormant_ids) >= 10
     assert len(res.reawakened_ids) >= 1
 
 

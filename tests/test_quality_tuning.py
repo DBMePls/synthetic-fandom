@@ -756,3 +756,259 @@ def test_long_horizon_universal_fixes_unit_coverage(tmp_path: Path) -> None:
     )
     assert gen_node is not None
     assert gen_node.payload.media_desc == "A scribbled napkin diagram with red arrows."
+
+
+def test_spawner_prompt_anonymous_handles_and_no_formal_punctuation(tmp_path: Path) -> None:
+    db = Database(tmp_path / "spawn_anon.db")
+    db.init_schema()
+    proj = db.create_project("Anon Story", "original", "niche")
+    captured_prompts: list[str] = []
+
+    class _CaptureAdapter:
+        async def generate(self, **kwargs: Any) -> ProviderResponse:
+            captured_prompts.append(kwargs.get("prompt", ""))
+            return ProviderResponse(text=json.dumps({"users": []}))
+
+        async def count_tokens(self, **kwargs: Any) -> int:
+            return 100
+
+        async def create_cache(self, **kwargs: Any) -> tuple[str, int]:
+            return "c1", 100
+
+        async def delete_cache(self, cache_id: str) -> None:
+            return None
+
+    router = LLMRouter(LLMRouterConfig(), gemini_adapter=_CaptureAdapter())
+    asyncio.run(
+        spawn_user_cohort(
+            router,
+            project=proj,
+            signals=StorySignals(),
+            count=2,
+            current_chapter_num=1,
+            current_sim_day=1,
+            checkpoint_k=None,
+            existing_users=[],
+            default_spaces_by_platform={"pwitter": ["pwitter:global"]},
+            rng=random.Random(2),
+        )
+    )
+    assert captured_prompts
+    p = captured_prompts[0]
+    assert "anonymous internet pseudonyms" in p
+    assert "FirstName_LastInitial_Year" in p
+    assert "semicolons" in p and "em-dashes" in p and "polished punctuation" in p
+    assert "Do NOT define readers by niche technical professions" in p
+    assert "reading taste" in p.lower()
+
+
+def test_length_band_distributions_and_anti_dead_internet_rules(tmp_path: Path) -> None:
+    from backend.agents.broker import _LENGTH_BAND_DIRECTIONS, roll_length_band
+
+    cart_pw = get_registry().get("pwitter")
+    cart_vd = get_registry().get("veddit")
+
+    rng_pw = random.Random(101)
+    n_draws = 1000
+    pw_bands = [
+        roll_length_band(
+            rng_pw.uniform(0.05, 0.50),
+            cart_pw,
+            "baseline",
+            is_reply=(i % 2 == 0),
+            rng=rng_pw,
+        )
+        for i in range(n_draws)
+    ]
+    pw_short = sum(1 for b in pw_bands if b in ("fragment", "brief")) / n_draws
+    pw_frag = sum(1 for b in pw_bands if b == "fragment") / n_draws
+    assert pw_short >= 0.75
+    assert pw_frag >= 0.35
+
+    rng_vd = random.Random(202)
+    vd_reply_bands = [
+        roll_length_band(
+            rng_vd.uniform(0.25, 0.85),
+            cart_vd,
+            "baseline",
+            is_reply=True,
+            rng=rng_vd,
+        )
+        for _ in range(n_draws)
+    ]
+    vd_reply_short = sum(1 for b in vd_reply_bands if b in ("fragment", "brief")) / n_draws
+    assert 0.38 <= vd_reply_short <= 0.65
+
+    assert "2-10 words" in _LENGTH_BAND_DIRECTIONS["fragment"]
+    assert "10-25 words" in _LENGTH_BAND_DIRECTIONS["brief"]
+    assert "25-75 words" in _LENGTH_BAND_DIRECTIONS["standard"]
+    assert "75-180 words" in _LENGTH_BAND_DIRECTIONS["deep"]
+
+    db = Database(tmp_path / "cadence.db")
+    db.init_schema()
+    proj = db.create_project("Cadence Story", "original", "niche")
+    pw_space = next(s for s in db.list_spaces(proj.id) if s.platform_id == "pwitter")
+    u1 = _make_user(proj.id, "u1", "moss_9", active_spaces=[pw_space.space_id])
+    db.insert_users([u1])
+    tick = db.create_tick(proj.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=1)
+    access = resolve_story_access(
+        u1, current_chapter_num=1, wave_stage="wave_1b", full_story_cache=None,
+        checkpoint_cache=None, checkpoint_k=None, latest_chapter=None, project=proj, force_detached=True,
+    )
+    reg = compute_momentary_register(u1, cart_pw, is_reply=False, rng=random.Random(3))
+    bp = build_agent_prompt(
+        db=db, project=proj, user=u1, cartridge=cart_pw, space=pw_space, node_type="post",
+        wave_stage="wave_1b", current_chapter_num=1, current_sim_day=1, current_tick_id=tick.id,
+        zeitgeist=ZeitgeistState(), story_access=access, register=reg,
+    )
+    assert "NEVER use semicolons (;)" in bp.system_instruction
+    assert "Honestly," in bp.system_instruction
+    assert "natural online bluntness" in bp.system_instruction
+
+
+def test_cast_diversity_per_tick_cap_and_softened_skew(tmp_path: Path) -> None:
+    from collections import Counter
+
+    from backend.core.dynamics import compute_participation_budget, manage_active_cast
+    from backend.core.models import default_dynamics_for_scale
+
+    niche_dyn = default_dynamics_for_scale("niche")
+    budget = compute_participation_budget(
+        niche_dyn, active_sim_count=0, chapter_num=1, rng=random.Random(4)
+    )
+    assert 22 <= budget.spawn_count <= 28
+
+    cast_res = manage_active_cast([], dynamics=niche_dyn, rng=random.Random(4))
+    assert 35 <= cast_res.target_soft_cap <= 85
+
+    db = Database(tmp_path / "diversity.db")
+    db.init_schema()
+    proj = db.create_project("Diverse Story", "original", "niche")
+    spaces = db.list_spaces(proj.id)
+    space_ids = [s.space_id for s in spaces]
+    seed_users = [
+        _make_user(
+            proj.id,
+            f"u_{i}",
+            f"anon_{i}",
+            last_chapter_read=1,
+            active_spaces=space_ids,
+        ).model_copy(update={"activity_drive": 0.90 if i < 5 else 0.25})
+        for i in range(30)
+    ]
+    db.insert_users(seed_users)
+
+    router = LLMRouter(LLMRouterConfig(), gemini_adapter=_FullEngineMockAdapter())
+    engine = SimulationEngine(db, router, rng=random.Random(7))
+
+    # Tiny-cast fallback: 4-user pool with 2 already at cap still fills count=4
+    tiny = seed_users[:4]
+    picked_tiny = engine._sample_participants(
+        tiny,
+        4,
+        newcomer_share=0.0,
+        current_chapter_num=2,
+        tick_author_counts={tiny[0].id: 2, tiny[1].id: 2},
+        max_per_tick=2,
+    )
+    assert len(picked_tiny) == 4
+
+    tick = asyncio.run(
+        engine.run_chapter_drop(
+            proj.id,
+            title="Ch 1",
+            raw_text="A brisk opening chapter with sharp conflict and dialogue.",
+        )
+    )
+    sim_nodes = [
+        n
+        for n in db.list_content_nodes(proj.id, tick_id=tick.id)
+        if not n.payload.is_megathread and n.node_type != "mod_notice"
+    ]
+    author_counts = Counter(n.author_id for n in sim_nodes)
+    assert max(author_counts.values()) <= 2
+    assert len(author_counts) >= 16
+
+
+def test_audit_quality_dead_internet_checks(tmp_path: Path) -> None:
+    from scripts.audit_quality import audit_quality
+
+    # 1. Realistic short-form DB passes
+    good_db_path = tmp_path / "good_audit.db"
+    db_ok = Database(good_db_path)
+    db_ok.init_schema()
+    p_ok = db_ok.create_project("Good Story", "original", "obscure")
+    pw_sp = next(s for s in db_ok.list_spaces(p_ok.id) if s.platform_id == "pwitter")
+    vd_sp = next(s for s in db_ok.list_spaces(p_ok.id) if s.platform_id == "veddit")
+    users_ok = [
+        _make_user(p_ok.id, f"u{i}", f"user_{i}", active_spaces=[pw_sp.space_id, vd_sp.space_id])
+        for i in range(6)
+    ]
+    db_ok.insert_users(users_ok)
+    t_ok = db_ok.create_tick(p_ok.id, "chapter_drop", start_sim_day=0, sim_day=1, chapter_num=1)
+    pw_root = ContentNode(
+        id="pw_r", project_id=p_ok.id, platform_id="pwitter", space_id=pw_sp.space_id,
+        parent_id=None, root_id="pw_r", node_type="post", author_id="u0", tick_id=t_ok.id,
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(body="wait he actually did it lol", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=5, replies_count=1), status="active",
+    )
+    pw_rep = ContentNode(
+        id="pw_c1", project_id=p_ok.id, platform_id="pwitter", space_id=pw_sp.space_id,
+        parent_id="pw_r", root_id="pw_r", node_type="reply", author_id="u1", tick_id=t_ok.id,
+        stage="wave_2a", sim_day=1, sim_timestamp="Day 0001 10:05",
+        payload=ContentNodePayload(body="no way that holds up next week", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=2, replies_count=0), status="active",
+    )
+    vd_root = ContentNode(
+        id="vd_r", project_id=p_ok.id, platform_id="veddit", space_id=vd_sp.space_id,
+        parent_id=None, root_id="vd_r", node_type="thread", author_id="u2", tick_id=t_ok.id,
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:01",
+        payload=ContentNodePayload(title="Ch 1 thoughts", body="Loved the pacing in the second half.", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=8, replies_count=3), status="active",
+    )
+    vd_c1 = ContentNode(
+        id="vd_c1", project_id=p_ok.id, platform_id="veddit", space_id=vd_sp.space_id,
+        parent_id="vd_r", root_id="vd_r", node_type="reply", author_id="u3", tick_id=t_ok.id,
+        stage="wave_2a", sim_day=1, sim_timestamp="Day 0001 10:10",
+        payload=ContentNodePayload(body="Same, that kitchen scene hit hard.", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=4, replies_count=1), status="active",
+    )
+    vd_c2 = ContentNode(
+        id="vd_c2", project_id=p_ok.id, platform_id="veddit", space_id=vd_sp.space_id,
+        parent_id="vd_c1", root_id="vd_r", node_type="reply", author_id="u4", tick_id=t_ok.id,
+        stage="wave_2b", sim_day=1, sim_timestamp="Day 0001 10:15",
+        payload=ContentNodePayload(body="Totally disagreed at first tbh.", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=2, replies_count=1), status="active",
+    )
+    vd_c3 = ContentNode(
+        id="vd_c3", project_id=p_ok.id, platform_id="veddit", space_id=vd_sp.space_id,
+        parent_id="vd_c2", root_id="vd_r", node_type="reply", author_id="u5", tick_id=t_ok.id,
+        stage="wave_2b", sim_day=1, sim_timestamp="Day 0001 10:20",
+        payload=ContentNodePayload(body="Fair enough, see how Ch 2 plays it.", tags=["ch1"]),
+        metrics=ContentNodeMetrics(likes=1, replies_count=0), status="active",
+    )
+    db_ok.insert_content_nodes([pw_root, pw_rep, vd_root, vd_c1, vd_c2, vd_c3])
+    assert audit_quality(good_db_path, p_ok.id) == 0
+
+    # 2. Dead-Internet DB (semicolons, 'Honestly,' openers, zero short posts) fails
+    bad_db_path = tmp_path / "bad_audit.db"
+    db_bad = Database(bad_db_path)
+    db_bad.init_schema()
+    p_bad = db_bad.create_project("Bad Story", "original", "obscure")
+    pw_sp_b = next(s for s in db_bad.list_spaces(p_bad.id) if s.platform_id == "pwitter")
+    u_b = _make_user(p_bad.id, "ub0", "bot_0", active_spaces=[pw_sp_b.space_id])
+    db_bad.insert_users([u_b])
+    t_bad = db_bad.create_tick(p_bad.id, "chapter_drop", start_sim_day=0, sim_day=1, chapter_num=1)
+    bad_post = ContentNode(
+        id="bad_1", project_id=p_bad.id, platform_id="pwitter", space_id=pw_sp_b.space_id,
+        parent_id=None, root_id="bad_1", node_type="post", author_id="ub0", tick_id=t_bad.id,
+        stage="wave_1b", sim_day=1, sim_timestamp="Day 0001 10:00",
+        payload=ContentNodePayload(
+            body="Honestly, this chapter demonstrates remarkable restraint; every single character choice reinforces the broader thematic tension cleanly.",
+            tags=["ch1"],
+        ),
+        metrics=ContentNodeMetrics(likes=3, replies_count=0), status="active",
+    )
+    db_bad.insert_content_nodes([bad_post])
+    assert audit_quality(bad_db_path, p_bad.id) == 1

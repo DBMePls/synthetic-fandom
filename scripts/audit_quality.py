@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import random
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -330,6 +331,103 @@ def audit_quality(
             f"avg={avg_prompt:.0f} chars across {len(prompt_lens)} sample(s)",
         )
     )
+
+    # 6-9. Dead-Internet realism checks (short-form platforms detected via effort_delta < 0)
+    sf_plats = {
+        c.platform_id
+        for c in cartridges.values()
+        if float(c.temperament_modifiers.get("effort_delta", 0.0)) < 0.0
+    }
+    sim_nodes = [
+        n
+        for n in nodes
+        if not n.payload.is_megathread
+        and n.node_type != "mod_notice"
+        and n.status != "removed"
+        and users_by_id.get(n.author_id) is not None
+        and users_by_id[n.author_id].account_role == "sim"
+    ]
+    sf_sim_nodes = [n for n in sim_nodes if n.platform_id in sf_plats]
+
+    if sf_sim_nodes:
+        short_cnt = sum(1 for n in sf_sim_nodes if len(n.payload.body.split()) < 12)
+        short_pct = short_cnt / len(sf_sim_nodes)
+        checks.append(
+            (
+                "Short-form posts under 12 words (>= 25%)",
+                short_pct >= 0.25,
+                f"{short_cnt}/{len(sf_sim_nodes)} ({short_pct:.1%})",
+            )
+        )
+        semi_cnt = sum(1 for n in sf_sim_nodes if ";" in n.payload.body)
+        semi_pct = semi_cnt / len(sf_sim_nodes)
+        checks.append(
+            (
+                "Short-form semicolon rate (<= 3%)",
+                semi_pct <= 0.03,
+                f"{semi_cnt}/{len(sf_sim_nodes)} ({semi_pct:.1%})",
+            )
+        )
+    else:
+        checks.append(
+            ("Short-form posts under 12 words (>= 25%)", True, "no short-form sim posts")
+        )
+        checks.append(
+            ("Short-form semicolon rate (<= 3%)", True, "no short-form sim posts")
+        )
+
+    if sim_nodes:
+        hon_cnt = sum(
+            1
+            for n in sim_nodes
+            if re.match(r"^\s*honestly\b", n.payload.body, re.IGNORECASE)
+        )
+        hon_pct = hon_cnt / len(sim_nodes)
+        checks.append(
+            (
+                "'Honestly' opener rate (<= 8%)",
+                hon_pct <= 0.08,
+                f"{hon_cnt}/{len(sim_nodes)} ({hon_pct:.1%})",
+            )
+        )
+    else:
+        checks.append(("'Honestly' opener rate (<= 8%)", True, "no sim posts"))
+
+    active_sim_count = sum(
+        1 for u in users if u.account_role == "sim" and not u.is_dormant
+    )
+    if latest_ch_tick is not None:
+        plat_ids = sorted(cartridges.keys())
+        per_ch_plat_counts: dict[str, list[int]] = {pid: [] for pid in plat_ids}
+        for ct in chapter_ticks:
+            ct_sim = [n for n in sim_nodes if n.tick_id == ct.id]
+            for pid in plat_ids:
+                per_ch_plat_counts[pid].append(
+                    len({n.author_id for n in ct_sim if n.platform_id == pid})
+                )
+        latest_sim = [n for n in sim_nodes if n.tick_id == latest_ch_tick.id]
+        latest_unique = len({n.author_id for n in latest_sim})
+        latest_by_plat = ", ".join(
+            f"{pid}:{len({n.author_id for n in latest_sim if n.platform_id == pid})}"
+            for pid in plat_ids
+        )
+        avg_by_plat = ", ".join(
+            f"{pid}:{(sum(vals) / len(vals)):.1f}"
+            for pid, vals in per_ch_plat_counts.items()
+            if vals
+        )
+        min_unique = min(12, max(3, round(active_sim_count * 0.40)))
+        checks.append(
+            (
+                f"Unique active authors per chapter (>= {min_unique})",
+                latest_unique >= min_unique,
+                f"latest={latest_unique} [{latest_by_plat}] | avg_per_ch=[{avg_by_plat}]",
+            )
+        )
+    else:
+        checks.append(
+            ("Unique active authors per chapter", False, "no chapter_drop ticks")
+        )
 
     # Optional --llm-judge
     low_excerpts: list[str] = []

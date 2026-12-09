@@ -531,39 +531,73 @@ class SimulationEngine:
         newcomer_share: float,
         current_chapter_num: int,
         exclude_ids: set[str] | None = None,
+        tick_author_counts: Mapping[str, int] | None = None,
+        max_per_tick: int | None = None,
     ) -> list[User]:
         excluded = exclude_ids or set()
         pool = [u for u in active_sim_users if u.id not in excluded]
         if not pool or count <= 0:
             return []
-        newcomers = [u for u in pool if u.joined_chapter == current_chapter_num]
-        regulars = [u for u in pool if u.joined_chapter < current_chapter_num]
 
-        target_new = min(len(newcomers), round(count * newcomer_share))
-        chosen: list[User] = []
-        if target_new > 0:
-            chosen.extend(self.rng.sample(newcomers, k=target_new))
-        remaining_needed = count - len(chosen)
-        if remaining_needed > 0 and regulars:
-            weights = [max(0.05, u.activity_drive) for u in regulars]
-            k = min(len(regulars), remaining_needed)
-            # Weighted sampling without replacement
-            rem_pool = list(regulars)
+        counts = tick_author_counts or {}
+
+        def _pick_weighted(items: list[User], weights: list[float], k: int) -> list[User]:
+            rem_pool = list(items)
             rem_weights = list(weights)
-            for _ in range(k):
+            out: list[User] = []
+            for _ in range(min(len(rem_pool), k)):
                 picked = self.rng.choices(rem_pool, weights=rem_weights, k=1)[0]
                 idx = rem_pool.index(picked)
-                chosen.append(picked)
+                out.append(picked)
                 rem_pool.pop(idx)
                 rem_weights.pop(idx)
-        # Top up from remaining newcomers if still short
-        still_needed = count - len(chosen)
-        if still_needed > 0:
-            chosen_ids = {u.id for u in chosen}
-            leftover = [u for u in pool if u.id not in chosen_ids]
-            if leftover:
-                chosen.extend(self.rng.sample(leftover, k=min(len(leftover), still_needed)))
-        return chosen
+            return out
+
+        def _select_from_pool(subpool: list[User], target_k: int) -> list[User]:
+            if not subpool or target_k <= 0:
+                return []
+            newcomers = [u for u in subpool if u.joined_chapter == current_chapter_num]
+            regulars = [u for u in subpool if u.joined_chapter < current_chapter_num]
+
+            target_new = min(len(newcomers), round(target_k * newcomer_share))
+            out: list[User] = []
+            if target_new > 0:
+                new_weights = [
+                    0.30 if counts.get(u.id, 0) > 0 else 1.0 for u in newcomers
+                ]
+                out.extend(_pick_weighted(newcomers, new_weights, target_new))
+
+            remaining_needed = target_k - len(out)
+            if remaining_needed > 0 and regulars:
+                reg_weights = [
+                    (0.35 + 0.65 * (max(0.05, u.activity_drive) ** 0.7))
+                    * (0.30 if counts.get(u.id, 0) > 0 else 1.0)
+                    for u in regulars
+                ]
+                out.extend(_pick_weighted(regulars, reg_weights, remaining_needed))
+
+            still_needed = target_k - len(out)
+            if still_needed > 0:
+                out_ids = {u.id for u in out}
+                leftover = [u for u in subpool if u.id not in out_ids]
+                if leftover:
+                    left_weights = [
+                        0.30 if counts.get(u.id, 0) > 0 else 1.0 for u in leftover
+                    ]
+                    out.extend(_pick_weighted(leftover, left_weights, still_needed))
+            return out
+
+        if max_per_tick is not None and tick_author_counts is not None:
+            primary_pool = [u for u in pool if counts.get(u.id, 0) < max_per_tick]
+            chosen = _select_from_pool(primary_pool, count)
+            if len(chosen) < count:
+                chosen_ids = {u.id for u in chosen}
+                overflow = [u for u in pool if u.id not in chosen_ids]
+                overflow.sort(key=lambda u: (counts.get(u.id, 0), self.rng.random()))
+                chosen.extend(overflow[: count - len(chosen)])
+            return chosen
+
+        return _select_from_pool(pool, count)
 
     async def _run_chapter_drop_pipeline(
         self,
@@ -994,17 +1028,29 @@ class SimulationEngine:
                     )
                 }
 
+                per_tick_cap = 3 if len(active_sim_users) <= 12 else 2
+
+                def _current_tick_author_counts() -> Counter[str]:
+                    return Counter(
+                        n.author_id
+                        for n in self.db.list_content_nodes(project.id, tick_id=tick.id)
+                        if not n.payload.is_megathread and n.node_type != "mod_notice"
+                    )
+
                 # 4. Stage 'wave_1a'
                 if _should_run("wave_1a"):
                     current_stage = "wave_1a"
                     if budget.wave_1a_count <= 0:
                         self.db.commit_stage_nodes(tick.id, "wave_1a", [])
                     else:
+                        w1a_counts = _current_tick_author_counts()
                         w1a_users = self._sample_participants(
                             active_sim_users,
                             budget.wave_1a_count,
                             newcomer_share=budget.newcomer_share,
                             current_chapter_num=chapter_num,
+                            tick_author_counts=w1a_counts,
+                            max_per_tick=per_tick_cap,
                         )
                         w1a_prompts: list[BrokeredPrompt] = []
                         for u in w1a_users:
@@ -1023,7 +1069,6 @@ class SimulationEngine:
                                 project=project,
                                 rng=self.rng,
                             )
-                            reg = compute_momentary_register(u, cart, rng=self.rng)
                             mega_node = mega_by_space.get(sp.space_id)
                             if (
                                 mega_node is not None
@@ -1037,6 +1082,9 @@ class SimulationEngine:
                                     u, cart, "wave_1a", rng=self.rng
                                 )
                                 target_node = None
+                            reg = compute_momentary_register(
+                                u, cart, is_reply=(ntype == "reply"), rng=self.rng
+                            )
                             w1a_prompts.append(
                                 build_agent_prompt(
                                     db=self.db,
@@ -1094,12 +1142,15 @@ class SimulationEngine:
                         if u.reading_state is not None
                         and u.reading_state.status in ("caught_up", "behind")
                     ]
+                    w1b_counts = _current_tick_author_counts()
                     w1b_users = self._sample_participants(
                         w1b_reader_pool if w1b_reader_pool else active_sim_users,
                         budget.wave_1b_count,
                         newcomer_share=budget.newcomer_share,
                         current_chapter_num=chapter_num,
                         exclude_ids=w1a_authors,
+                        tick_author_counts=w1b_counts,
+                        max_per_tick=per_tick_cap,
                     )
                     w1b_prompts: list[BrokeredPrompt] = []
                     for u in w1b_users:
@@ -1118,7 +1169,6 @@ class SimulationEngine:
                             project=project,
                             rng=self.rng,
                         )
-                        reg = compute_momentary_register(u, cart, rng=self.rng)
                         mega_node = mega_by_space.get(sp.space_id)
                         if (
                             mega_node is not None
@@ -1132,6 +1182,9 @@ class SimulationEngine:
                                 u, cart, "wave_1b", rng=self.rng
                             )
                             target_node = None
+                        reg = compute_momentary_register(
+                            u, cart, is_reply=(ntype == "reply"), rng=self.rng
+                        )
                         snippets = (
                             [n for n in w1a_existing if n.space_id == sp.space_id][:5]
                             if can_receive_wave_1a_snippets(u)
@@ -1208,11 +1261,14 @@ class SimulationEngine:
                         t.id: t.chapter_num for t in self.db.list_ticks(project.id)
                     }
                     rep_map = {u.id: u.reputation_score for u in active_sim_users}
+                    w2a_counts = _current_tick_author_counts()
                     w2a_users = self._sample_participants(
                         active_sim_users,
                         budget.wave_2a_count,
                         newcomer_share=budget.newcomer_share,
                         current_chapter_num=chapter_num,
+                        tick_author_counts=w2a_counts,
+                        max_per_tick=per_tick_cap,
                     )
                     w2a_prompts: list[BrokeredPrompt] = []
                     w2a_picked_counts: Counter[str] = Counter()
@@ -1285,7 +1341,9 @@ class SimulationEngine:
                             project=project,
                             rng=self.rng,
                         )
-                        reg = compute_momentary_register(u, cart, rng=self.rng)
+                        reg = compute_momentary_register(
+                            u, cart, is_reply=True, rng=self.rng
+                        )
                         own_intra = [n for n in tick_nodes if n.author_id == u.id]
                         w2a_prompts.append(
                             build_agent_prompt(
@@ -1363,6 +1421,7 @@ class SimulationEngine:
 
                     w2b_prompts: list[BrokeredPrompt] = []
                     used_pairs: set[tuple[str, str]] = set()
+                    prior_tick_counts = _current_tick_author_counts()
                     w2b_author_counts: Counter[str] = Counter()
                     r2a_author_counts: Counter[str] = Counter()
                     r1_budget = (
@@ -1389,7 +1448,12 @@ class SimulationEngine:
                             continue
                         if (orig_author.id, reply_node.id) in used_pairs:
                             continue
-                        if w2b_author_counts[orig_author.id] >= 2:
+                        if (
+                            w2b_author_counts[orig_author.id] >= 2
+                            or prior_tick_counts[orig_author.id]
+                            + w2b_author_counts[orig_author.id]
+                            >= per_tick_cap
+                        ):
                             continue
                         sp = spaces_by_id.get(reply_node.space_id)
                         if sp is None:
@@ -1411,7 +1475,9 @@ class SimulationEngine:
                             is_personal_subchain=True,
                             rng=self.rng,
                         )
-                        reg = compute_momentary_register(orig_author, cart, rng=self.rng)
+                        reg = compute_momentary_register(
+                            orig_author, cart, is_reply=True, rng=self.rng
+                        )
                         own_intra = [n for n in tick_nodes if n.author_id == orig_author.id]
                         interactive_2b: list[NodeType] = [
                             nt
@@ -1465,6 +1531,8 @@ class SimulationEngine:
                             bystander_slots,
                             newcomer_share=budget.newcomer_share,
                             current_chapter_num=chapter_num,
+                            tick_author_counts=prior_tick_counts + w2b_author_counts,
+                            max_per_tick=per_tick_cap,
                         )
                         sorted_bystander_targets = sorted(
                             bystander_pool,
@@ -1475,7 +1543,11 @@ class SimulationEngine:
                             reverse=True,
                         )
                         for u in bystanders:
-                            if w2b_author_counts[u.id] >= 2:
+                            if (
+                                w2b_author_counts[u.id] >= 2
+                                or prior_tick_counts[u.id] + w2b_author_counts[u.id]
+                                >= per_tick_cap
+                            ):
                                 continue
                             eligible_targets = [
                                 cand
@@ -1511,7 +1583,9 @@ class SimulationEngine:
                                 thread_friction=tf,
                                 rng=self.rng,
                             )
-                            reg = compute_momentary_register(u, cart, rng=self.rng)
+                            reg = compute_momentary_register(
+                                u, cart, is_reply=True, rng=self.rng
+                            )
                             own_intra = [n for n in tick_nodes if n.author_id == u.id]
                             interactive_b: list[NodeType] = [
                                 nt
@@ -1612,6 +1686,9 @@ class SimulationEngine:
                                 or r1_node.space_id not in ret_author.active_spaces
                                 or r2a_author_counts[ret_author.id] >= 1
                                 or w2b_author_counts[ret_author.id] >= 2
+                                or prior_tick_counts[ret_author.id]
+                                + w2b_author_counts[ret_author.id]
+                                >= per_tick_cap
                             ):
                                 continue
                             sp = spaces_by_id.get(r1_node.space_id)
@@ -1636,7 +1713,11 @@ class SimulationEngine:
                                 rng=self.rng,
                             )
                             reg = compute_momentary_register(
-                                ret_author, cart, has_active_memes=has_memes, rng=self.rng
+                                ret_author,
+                                cart,
+                                has_active_memes=has_memes,
+                                is_reply=True,
+                                rng=self.rng,
                             )
                             own_intra = [n for n in r2_tick_nodes if n.author_id == ret_author.id]
                             w2b_r2_prompts.append(
@@ -1674,9 +1755,16 @@ class SimulationEngine:
                                 rem_r2,
                                 newcomer_share=budget.newcomer_share,
                                 current_chapter_num=chapter_num,
+                                tick_author_counts=prior_tick_counts + w2b_author_counts,
+                                max_per_tick=per_tick_cap,
                             )
                             for u in r2_bystanders:
-                                if w2b_author_counts[u.id] >= 2:
+                                if (
+                                    w2b_author_counts[u.id] >= 2
+                                    or prior_tick_counts[u.id]
+                                    + w2b_author_counts[u.id]
+                                    >= per_tick_cap
+                                ):
                                     continue
                                 eligible_r2 = [
                                     cand
@@ -1708,7 +1796,11 @@ class SimulationEngine:
                                     rng=self.rng,
                                 )
                                 reg = compute_momentary_register(
-                                    u, cart, has_active_memes=has_memes, rng=self.rng
+                                    u,
+                                    cart,
+                                    has_active_memes=has_memes,
+                                    is_reply=True,
+                                    rng=self.rng,
                                 )
                                 own_intra = [n for n in r2_tick_nodes if n.author_id == u.id]
                                 w2b_r2_prompts.append(
@@ -1856,11 +1948,14 @@ class SimulationEngine:
                     current_stage = "wave_3"
                     tick_nodes = self.db.list_content_nodes(project.id, tick_id=tick.id)
                     nodes_by_id = {n.id: n for n in tick_nodes}
+                    w3_counts = _current_tick_author_counts()
                     w3_users = self._sample_participants(
                         active_sim_users,
                         budget.wave_3_count,
                         newcomer_share=budget.newcomer_share,
                         current_chapter_num=chapter_num,
+                        tick_author_counts=w3_counts,
+                        max_per_tick=per_tick_cap,
                     )
                     w3_prompts: list[BrokeredPrompt] = []
                     for u in w3_users:
@@ -1937,7 +2032,12 @@ class SimulationEngine:
                             force_detached=True,
                             rng=self.rng,
                         )
-                        reg = compute_momentary_register(u, cart, rng=self.rng)
+                        reg = compute_momentary_register(
+                            u,
+                            cart,
+                            is_reply=(ntype in ("reply", "quote")),
+                            rng=self.rng,
+                        )
                         own_intra = [n for n in tick_nodes if n.author_id == u.id]
                         w3_prompts.append(
                             build_agent_prompt(
@@ -2887,7 +2987,11 @@ class SimulationEngine:
                             rng=self.rng,
                         )
                         reg = compute_momentary_register(
-                            u, cart, has_active_memes=has_memes, rng=self.rng
+                            u,
+                            cart,
+                            has_active_memes=has_memes,
+                            is_reply=(ntype in ("reply", "quote")),
+                            rng=self.rng,
                         )
                         node_days_since = (
                             max(0, node_day - project.last_chapter_sim_day)
@@ -3015,7 +3119,11 @@ class SimulationEngine:
                                 rng=self.rng,
                             )
                             reg = compute_momentary_register(
-                                u, cart, has_active_memes=has_memes, rng=self.rng
+                                u,
+                                cart,
+                                has_active_memes=has_memes,
+                                is_reply=True,
+                                rng=self.rng,
                             )
                             own_intra = [n for n in r1_nodes if n.author_id == u.id]
                             r2_days_since = (
@@ -3448,7 +3556,12 @@ class SimulationEngine:
                                 force_detached=(chapter_num < 1),
                                 rng=self.rng,
                             )
-                            reg = compute_momentary_register(u, cart, rng=self.rng)
+                            reg = compute_momentary_register(
+                                u,
+                                cart,
+                                is_reply=(ntype in ("reply", "quote")),
+                                rng=self.rng,
+                            )
                             combined_openers = list(
                                 dict.fromkeys([*base_openers, *extra_openers])
                             )

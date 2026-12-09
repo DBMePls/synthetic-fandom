@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Replaced real-name handle and formal punctuation biases in user spawning with anonymous internet pseudonyms, minimal/mismatched display names, and casual modern writing-mechanics distributions.
+- Tightened short-form length bands (`fragment` 2–10 words, `brief` 10–25 words, `standard` 25–75 words, `deep` 75–180 words), shifted length-band weighting by platform effort and reply context, and added anti-template cadence rules banning semicolons/em-dashes on short posts and `"Honestly,"` / essay-closer fillers.
+- Raised initial `niche` cast spawns, expanded the active cast soft cap (`35–85`), softened `activity_drive` sampling skew, and added a per-tick per-author participation cap so chapters surface more unique voices at the same token budget.
+- Added automated Dead-Internet realism checks (short-form `< 12w` rate, semicolon rate, `"honestly"` opener rate, and unique active authors per chapter per platform) to `scripts/audit_quality.py`.
+
 - Scaled `time_skip` ("Pass Time") activity budgets with both visibility and hiatus length (`+1d`, `+1w`, `+1m`) and added a soft long-tail decay floor so extended hiatuses cool down naturally without flatlining.
 - Spread `time_skip_wave` posts across multiple days with front-loaded timestamps and added a second atomic reply/quote round so hiatus posts get real peer banter strictly after their parent timestamps.
 - Fixed post-hiatus visibility double-decay on comeback chapters, preserved long-arc `active_predictions` and `iconic_moments` across chapters with explicit resolution, capped emergent memes to concise phrases (<= 7 words / 55 chars), and improved high-volatility thread friction and peer rivalry detection.

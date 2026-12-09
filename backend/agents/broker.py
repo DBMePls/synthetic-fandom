@@ -93,20 +93,22 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 _LENGTH_BAND_DIRECTIONS: dict[LengthBand, str] = {
     "fragment": (
-        "Length constraint (fragment, <= 18 words): write a single ultra-brief line or "
-        "sentence fragment only. This length constraint ALWAYS overrides Writing mechanics."
+        "Length constraint (fragment, strictly 2-10 words): write ONE tiny raw reaction, "
+        "blunt remark, offhand joke, or gut response only. Do NOT use semicolons (;) or "
+        "em-dashes (—). This length constraint ALWAYS overrides Writing mechanics."
     ),
     "brief": (
-        "Length constraint (brief, <= 40 words): write 1-2 casual sentences only; do not pad. "
+        "Length constraint (brief, 10-25 words): write 1-2 quick casual sentences only; "
+        "do not pad. Do NOT use semicolons (;) or em-dashes (—). "
         "This length constraint ALWAYS overrides Writing mechanics."
     ),
     "standard": (
-        "Length constraint (standard, <= 95 words): write 1 compact paragraph. "
+        "Length constraint (standard, 25-75 words): write 1 compact casual paragraph. "
         "This length constraint ALWAYS overrides Writing mechanics."
     ),
     "deep": (
-        "Length constraint (deep, <= 220 words): write a structured multi-paragraph response. "
-        "This length constraint ALWAYS overrides Writing mechanics."
+        "Length constraint (deep, 75-180 words): write a multi-paragraph response only "
+        "when warranted. This length constraint ALWAYS overrides Writing mechanics."
     ),
 }
 
@@ -297,28 +299,44 @@ def roll_length_band(
     cartridge: PlatformCartridge,
     mask_slip_mode: MaskSlipMode,
     *,
+    is_reply: bool = False,
     rng: random.Random | None = None,
 ) -> LengthBand:
     gen = rng if rng is not None else random
     if mask_slip_mode == "low_effort_driveby":
-        return "fragment" if gen.random() < 0.75 else "brief"
+        return "fragment" if gen.random() < 0.80 else "brief"
 
     effort_delta = float(cartridge.temperament_modifiers.get("effort_delta", 0.0))
-    if effective_effort < 0.30:
-        return "fragment" if gen.random() < 0.55 else "brief"
-    if effective_effort <= 0.75:
-        r = gen.random()
-        if r < 0.20:
-            return "fragment"
-        if r < 0.65:
-            return "brief"
-        return "standard"
+    bands: list[LengthBand] = ["fragment", "brief", "standard", "deep"]
+    if effort_delta < 0.0:
+        if effective_effort < 0.25:
+            weights = [0.62, 0.30, 0.08, 0.0] if is_reply else [0.55, 0.35, 0.10, 0.0]
+        elif effective_effort <= 0.55:
+            weights = [0.48, 0.37, 0.15, 0.0] if is_reply else [0.40, 0.40, 0.20, 0.0]
+        else:
+            deep_w = 0.03 if (not is_reply and effective_effort >= 0.85) else 0.0
+            weights = (
+                [0.35, 0.40, 0.25, 0.0]
+                if is_reply
+                else [0.25, 0.40, 0.32, deep_w]
+            )
+    else:
+        if is_reply:
+            if effective_effort < 0.35:
+                weights = [0.45, 0.40, 0.15, 0.0]
+            elif effective_effort <= 0.75:
+                weights = [0.22, 0.33, 0.40, 0.05]
+            else:
+                weights = [0.10, 0.25, 0.45, 0.20]
+        else:
+            if effective_effort < 0.35:
+                weights = [0.35, 0.45, 0.20, 0.0]
+            elif effective_effort <= 0.75:
+                weights = [0.12, 0.28, 0.52, 0.08]
+            else:
+                weights = [0.05, 0.15, 0.45, 0.35]
 
-    # High effective_effort (> 0.75): gate 'deep' to non-minimal platforms or very high effort
-    can_deep = effort_delta >= 0.0 or effective_effort >= 0.85
-    if can_deep and gen.random() < 0.55:
-        return "deep"
-    return "standard"
+    return gen.choices(bands, weights=weights, k=1)[0]
 
 
 def roll_focus_mode(
@@ -351,6 +369,7 @@ def compute_momentary_register(
     *,
     lens_match_boost: bool = False,
     has_active_memes: bool = False,
+    is_reply: bool = False,
     rng: random.Random | None = None,
 ) -> MomentaryRegister:
     """Compute Layer 3 momentary register: code-switching, mask-slip, length band, focus, temp."""
@@ -375,7 +394,9 @@ def compute_momentary_register(
     else:
         mask_slip = "baseline"
 
-    length_band = roll_length_band(eff_effort, cartridge, mask_slip, rng=gen)
+    length_band = roll_length_band(
+        eff_effort, cartridge, mask_slip, is_reply=is_reply, rng=gen
+    )
     attention = user.reading_state.attention if user.reading_state is not None else 0.5
     focus_mode = roll_focus_mode(
         eff_effort,
@@ -1010,6 +1031,10 @@ def build_agent_prompt(
         "Never write detached third-person book-report commentary (such as lecturing about thematic execution, narrative pacing choices, or forced polite both-sides neutrality).",
         "Write like an ordinary online reader—direct, conversational, colloquial, occasionally blunt or messy—across ALL length bands including standard and deep.",
         "Strictly avoid pompous literary-criticism phrasing, thesaurus stacking, polished em-dash essay cadence, or formal academic transitions.",
+        "Punctuation Rule: NEVER use semicolons (;) or em-dashes (—) on fragment or brief posts, and avoid them almost everywhere else unless assigned the deep length band with an explicitly formal persona.",
+        "Anti-Filler & Anti-Sitcom Rule: NEVER open a post with 'Honestly,' or polite 'Yes, and!' validation, and avoid corny sanitized sitcom exclamations.",
+        "Anti-Essay-Polish Rule: do NOT write neat 3-part parallel clauses or tidy 'clever punchline closer' wrap-up sentences to prove you read the chapter. Messy half-thoughts, blunt single-emotion takes, casual laziness, dry sarcasm, and imperfect casual phrasing are explicitly preferred for ordinary users.",
+        "Natural Online Bluntness Rule: match the story's maturity and your temperament/friction with natural online bluntness (including mild casual profanity when it fits your persona and the story's maturity) rather than forcing PG-13 politeness.",
         "Do not address every point in a post you reply to; casual indifference, selective fixation, and unpersuaded stubbornness are normal.",
         "Avoid formulaic conversational filler openers or tidy essay structures unless assigned the deep length band.",
         "Anti-Template Rule: never use formulaic contrarian contrast or scolding-the-crowd openers (such as 'everyone is focused on X, but the real issue is Y', 'it's not about X, it's about Y', 'people are missing the real point', 'watching everyone obsess/get hung up on X misses...', 'it is fascinating how fast everyone...', or 'reducing X to Y flattens...'). Avoid meta-critic buzzwords such as 'character work', 'dramatic irony', 'narrative shortcut', or 'thematic execution'. Vary openings naturally across direct reactions, questions, humor, brief remarks, agreements, or disagreements.",

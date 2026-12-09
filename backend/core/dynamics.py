@@ -257,18 +257,18 @@ def compute_participation_budget(
 
     newcomer_share = round(_clamp(0.10 + 0.35 * vis, 0.10, 0.40), 3)
 
-    target_soft_cap = int(30 + 40 * vis)
+    target_soft_cap = int(35 + 50 * vis)
     if chapter_num == 1 or active_sim_count == 0:
         if vis < 0.15:
-            spawn_count = max(5, min(8, int(round(4 + vis * 35))))
+            spawn_count = max(6, min(10, int(round(5 + vis * 40))))
         else:
-            spawn_count = max(14, min(28, int(round(12 + vis * 22))))
+            spawn_count = max(22, min(32, int(round(18 + vis * 22))))
     else:
         headroom = max(0, target_soft_cap - active_sim_count)
-        organic_influx = int(round(1 + vis * 7 + (3 if "discovery_spike" in catalysts else 0)))
-        spawn_count = min(max(1, organic_influx), max(2, headroom + 2))
-        if vis < 0.12 and active_sim_count >= 8 and not catalysts:
-            spawn_count = min(spawn_count, 1)
+        organic_influx = int(round(3 + vis * 9 + (4 if "discovery_spike" in catalysts else 0)))
+        spawn_count = min(max(1, organic_influx), max(2, headroom + 3))
+        if vis < 0.12 and active_sim_count >= 10 and not catalysts:
+            spawn_count = min(spawn_count, 2)
 
     return ParticipationBudget(
         total_participants=total,
@@ -289,12 +289,12 @@ def manage_active_cast(
     dynamics: ProjectDynamics,
     catalysts: Sequence[str] = (),
     days_since_last_chapter: int = 0,
-    min_cap: int = 30,
-    max_cap: int = 70,
+    min_cap: int = 35,
+    max_cap: int = 85,
     protected_user_ids: Collection[str] = (),
     rng: random.Random | None = None,
 ) -> CastRotationResult:
-    """Manage Active Cast Soft Budget (30-70) with dormancy rotation & re-awakening (sim-only)."""
+    """Manage Active Cast Soft Budget (35-85) with dormancy rotation & re-awakening (sim-only)."""
     gen = rng if rng is not None else random
     sim_users = [u for u in users if u.account_role == "sim"]
     active_sim = [u for u in sim_users if not u.is_dormant]
