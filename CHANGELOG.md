@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Hardened `.gitignore` and `scripts/bundle_codebase.py` secret exclusions to block `.env.*` variants (while keeping `.env.example`), local `settings.json`, VPN/SSH/certificate keys (`*.pem`, `*.key`, `*.ovpn`, `wg*.conf`), databases, logs, and eval artifacts.
 - Fixed automatic prefix-caching order on Gemini (`verbatim_prefix`) and OpenAI-compatible adapters so static fiction preamble + story XML always precede varying per-platform/persona instructions; added `AnthropicProviderAdapter` (`ANTHROPIC_API_KEY`, `claude-*`/`anthropic/*`) and OpenRouter `cache_control: {"type": "ephemeral"}` support, optional Gemini `thinking_level`, and automatic OpenAI-compat `response_format` JSON fallback.
 - Added secure LAN and static-IP VPN access controls (`FANDOM_SIM_HOST`, `FANDOM_SIM_PORT`, `FANDOM_SIM_ALLOWED_IPS` CIDR allowlist, `FANDOM_SIM_ACCESS_PASSWORD` with HMAC-signed HttpOnly session cookies and Bearer auth, `FANDOM_SIM_CORS_ORIGINS`, non-loopback fail-safe bind guard, and a minimal frontend password login overlay).
 - Made in-progress simulations survive page refreshes: backend simulation tasks now run shielded from HTTP disconnects with per-project 409 overlap protection, SQLite `busy_timeout`, and a live `GET /api/projects/{id}/status` endpoint; added a persistent `SimulationProgressBar` with stage-by-stage progress, live feed updates, orphaned-tick Resume recovery, and `localStorage` project selection persistence.

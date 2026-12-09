@@ -9,6 +9,10 @@ def _create_synthetic_project(root: Path) -> None:
     (root / "README.md").write_text("# Demo Project\n", encoding="utf-8")
     (root / ".env").write_text("SECRET_KEY=super-secret-value\n", encoding="utf-8")
     (root / ".env.local").write_text("LOCAL_TOKEN=do-not-leak\n", encoding="utf-8")
+    (root / ".env.vpn").write_text("VPN_SECRET=vpn-secret-value\n", encoding="utf-8")
+    (root / "settings.json").write_text('{"gemini_api_key": "secret-settings-key"}\n', encoding="utf-8")
+    (root / "vpn.ovpn").write_text("remote-cert-tls server ovpn-secret-data\n", encoding="utf-8")
+    (root / "wg0.conf").write_text("PrivateKey = wg-private-key-secret\n", encoding="utf-8")
     (root / ".env.example").write_text("API_KEY=your-key-here\n", encoding="utf-8")
     (root / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
 
@@ -40,10 +44,9 @@ def test_synthetic_bundle_defaults_and_safety(tmp_path: Path) -> None:
     assert "tests/test_app.py" in included_paths
 
     # Secrets are strictly excluded and not even listed in skipped files
-    assert ".env" not in included_paths
-    assert ".env.local" not in included_paths
-    assert ".env" not in skipped_map
-    assert ".env.local" not in skipped_map
+    for secret_name in (".env", ".env.local", ".env.vpn", "settings.json", "vpn.ovpn", "wg0.conf"):
+        assert secret_name not in included_paths
+        assert secret_name not in skipped_map
 
     # Binary files and lockfiles are excluded and reported in skipped
     assert "src/logo.png" in skipped_map
@@ -53,6 +56,10 @@ def test_synthetic_bundle_defaults_and_safety(tmp_path: Path) -> None:
     text = out_path.read_text(encoding="utf-8")
     assert "super-secret-value" not in text
     assert "do-not-leak" not in text
+    assert "vpn-secret-value" not in text
+    assert "secret-settings-key" not in text
+    assert "ovpn-secret-data" not in text
+    assert "wg-private-key-secret" not in text
     assert "=== DIRECTORY TREE (INCLUDED FILES) ===" in text
     assert "BEGIN FILE: README.md" in text
     assert "END FILE: README.md" in text

@@ -1,16 +1,79 @@
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
+# Environment & secrets
 .env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+settings.json
+secrets/
+*.secret
+*.secrets
+credentials.json
+*client_secret*.json
+*service_account*.json
+
+# Keys, certificates & VPN configs
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+*.ovpn
+wg*.conf
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+
+# Local runtime data & databases
 data/
 *.db
 *.db-wal
 *.db-shm
-frontend/node_modules/
-frontend/dist/
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sql
+*.bak
+
+# Eval runs, logs, bundles & scratch
+eval_runs/
+bench_runs/
+audit_runs/
+logs/
+*.log
+tmp/
+.tmp/
+scratch/
+codebase_bundle*.txt
+
+# Python & build artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 build/
 dist/
 *.spec
-codebase_bundle.txt
-eval_runs/
+*.zip
+*.tar.gz
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS & editor local state
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

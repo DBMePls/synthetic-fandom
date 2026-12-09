@@ -43,6 +43,16 @@ EXCLUDED_DIRS: frozenset[str] = frozenset(
         "dist",
         "build",
         "data",
+        "eval_runs",
+        "bench_runs",
+        "audit_runs",
+        "logs",
+        "secrets",
+        "tmp",
+        ".tmp",
+        "scratch",
+        ".vscode",
+        ".idea",
         ".mypy_cache",
         ".ruff_cache",
     }
@@ -126,6 +136,8 @@ SECRET_FILENAMES: frozenset[str] = frozenset(
     {
         "id_rsa",
         "id_ed25519",
+        "settings.json",
+        "credentials.json",
     }
 )
 
@@ -133,6 +145,12 @@ SECRET_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".pem",
         ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".ovpn",
+        ".secret",
+        ".secrets",
     }
 )
 
@@ -171,9 +189,13 @@ def is_secret_file(rel_posix: str) -> bool:
         return False
     if name == ".env" or name.startswith(".env."):
         return True
-    if name in SECRET_FILENAMES:
+    if name in SECRET_FILENAMES or name.startswith(("id_rsa", "id_ed25519")):
         return True
     if Path(name).suffix in SECRET_EXTENSIONS:
+        return True
+    if fnmatch.fnmatch(name, "wg*.conf"):
+        return True
+    if fnmatch.fnmatch(name, "*client_secret*.json") or fnmatch.fnmatch(name, "*service_account*.json"):
         return True
     return False
 
