@@ -49,13 +49,20 @@ CARTRIDGE = BaseCartridge(
     outsider_bleed_rate=0.18,
     attention_window_size=4,
     format_constraints=(
-        "Short-form microblog without titles. Keep posts compact and direct; "
-        "single-line reactions and brief fragments are normal. Standalone quote-posts "
-        "broadcast a reaction to another post to the wider timeline rather than replying inline."
+        "Short-form microblog without titles. Assume everyone already read the chapter—react "
+        "directly, elliptically, emotionally, or address characters/users directly (exclamations, "
+        "questions, blunt takes, shameless bias) rather than recapping a scene just to call it an "
+        "adjective. Quote-posts broadcast dunks or disagreement; replies fuel messy back-and-forth. "
+        "Non-fanwork media_desc should be a brief casual attachment (meme, screenshot, rough edit, "
+        "doodle), never a polished art prompt."
     ),
     culture_physics=(
-        "High-velocity broadcast graph shaped by affinity clusters and sudden cross-cluster "
-        "quote-posts. Visibility favors concise framing, immediate emotional reactions, "
-        "and public disagreement via quote-broadcasts rather than extended multi-paragraph essays."
+        "High-velocity broadcast graph with real opposing camps—unapologetic fans clashing with "
+        "blunt skeptics via quote-dunks, petty disagreement, and viral pile-ons rather than "
+        "unanimous agreement. Rewards immediacy and sharp back-and-forth over recaps or essays."
     ),
+    root_volume_multiplier=3.6,
+    reply_density_multiplier=1.3,
+    batch_burst_mode="timeline_burst",
+    burst_size_range=(5, 7),
 )

@@ -12,3 +12,5 @@ frontend/dist/
 build/
 dist/
 *.spec
+codebase_bundle.txt
+eval_runs/

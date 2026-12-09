@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from backend.core.models import (
+    BatchBurstMode,
     FeedRankingStrategy,
     NodeType,
     PlatformTopology,
@@ -39,6 +40,10 @@ class PlatformCartridge(Protocol):
     attention_window_size: int
     format_constraints: str
     culture_physics: str
+    root_volume_multiplier: float
+    reply_density_multiplier: float
+    batch_burst_mode: BatchBurstMode
+    burst_size_range: tuple[int, int]
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,10 @@ class BaseCartridge:
     attention_window_size: int
     format_constraints: str
     culture_physics: str
+    root_volume_multiplier: float = 1.0
+    reply_density_multiplier: float = 1.0
+    batch_burst_mode: BatchBurstMode = "flat_replies"
+    burst_size_range: tuple[int, int] = (4, 6)
 
 
 def normalize_slug(text: str, fallback: str = "story", max_len: int = 32) -> str:

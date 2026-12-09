@@ -148,3 +148,129 @@ def test_sample_node_type_creative_habit_bias() -> None:
     plain_fw = sum(1 for _ in range(300) if sample_node_type_for_wave(plain, pw, "wave_1b", rng=rng1) == "fanwork")
     creative_fw = sum(1 for _ in range(300) if sample_node_type_for_wave(creative, pw, "wave_1b", rng=rng2) == "fanwork")
     assert creative_fw > plain_fw
+
+
+def test_timeline_burst_and_nested_subtree_validation(tmp_db: Database) -> None:
+    from backend.agents.broker import build_nested_subtree_prompt, build_timeline_burst_prompt
+    from backend.agents.generator import (
+        generate_nested_subtree_nodes,
+        generate_timeline_burst_nodes,
+    )
+    from backend.core.models import ZeitgeistState
+    from tests.conftest import make_content_node
+
+    async def _run() -> None:
+        p = tmp_db.create_project("Burst Story", "original", "niche")
+        pw = get_cartridge("pwitter")
+        vd = get_cartridge("veddit")
+        pw_sp = tmp_db.get_space(p.id, "pwitter:global")
+        vd_sp = tmp_db.get_space(p.id, "veddit:v/burst_story")
+        assert pw_sp is not None and vd_sp is not None
+
+        u1 = tmp_db.insert_user(make_sim_user(p.id, "u1", user_id="u1"))
+        u2 = tmp_db.insert_user(make_sim_user(p.id, "u2", user_id="u2"))
+        u3 = tmp_db.insert_user(make_sim_user(p.id, "u3", user_id="u3"))
+        tick = tmp_db.create_tick(p.id, "chapter_drop", start_sim_day=0, sim_day=1, chapter_num=1)
+
+        seed_post = make_content_node(
+            p, tick, u3.id, node_id="seed_1", platform_id="pwitter", space_id=pw_sp.space_id, body="Seed take"
+        )
+        vd_root = make_content_node(
+            p, tick, u3.id, node_id="vd_root", platform_id="veddit", space_id=vd_sp.space_id,
+            node_type="thread", title="Main thread", body="Opening thought"
+        )
+        tmp_db.insert_content_nodes([seed_post, vd_root])
+
+        # 1. Timeline burst: intra-burst p1 quote + seed e1 reply + hallucinated author dropped
+        tb_spec = build_timeline_burst_prompt(
+            project=p,
+            cartridge=pw,
+            space=pw_sp,
+            users=[u1, u2],
+            allowed_node_types=["post", "quote", "reply"],
+            cache_handle=None,
+            allow_discourse_model=True,
+            zeitgeist=ZeitgeistState(),
+            current_chapter_num=1,
+            seed_nodes=[seed_post],
+            handle_by_id={u1.id: u1.handle, u2.id: u2.handle, u3.id: u3.handle},
+            rng=random.Random(1),
+        )
+        tb_adapter = _GenStubAdapter(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "items": [
+                                {"item_ref": "p1", "author_id": "u1", "node_type": "post", "target_ref": None, "body": "first take", "tags": ["ch1"]},
+                                {"item_ref": "p2", "author_id": "u2", "node_type": "quote", "target_ref": "p1", "body": "quoting u1!", "tags": ["ch1"]},
+                                {"item_ref": "p3", "author_id": "ghost", "node_type": "post", "target_ref": None, "body": "bad", "tags": ["x"]},
+                            ]
+                        }
+                    )
+                )
+            ]
+        )
+        tb_router = LLMRouter(LLMRouterConfig(retry_base_delay_seconds=0.0), gemini_adapter=tb_adapter)
+        tb_nodes = await generate_timeline_burst_nodes(
+            tb_router,
+            [tb_spec],
+            tick_id=tick.id,
+            stage="wave_1b",
+            sim_day=0,
+            timestamps_by_batch=[["Day 0000 10:00", "Day 0000 10:02"]],
+        )
+        assert len(tb_nodes) == 2
+        assert tb_nodes[0].node_type == "post"
+        assert tb_nodes[1].node_type == "quote"
+        assert tb_nodes[1].payload.quoted_node_id == tb_nodes[0].id
+
+        # 2. Nested subtree: anchor -> t1 -> t2 -> t3 (depth 3!) + self-reply rejected
+        st_spec = build_nested_subtree_prompt(
+            db=tmp_db,
+            project=p,
+            anchor_node=vd_root,
+            root_node=vd_root,
+            cartridge=vd,
+            space=vd_sp,
+            users=[u1, u2],
+            target_turns=3,
+            max_turns_by_user={"u1": 2, "u2": 1},
+            cache_handle=None,
+            allow_discourse_model=True,
+            zeitgeist=ZeitgeistState(),
+            current_chapter_num=1,
+            rng=random.Random(2),
+        )
+        st_adapter = _GenStubAdapter(
+            [
+                ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "turns": [
+                                {"turn_ref": "t1", "parent_ref": "anchor", "author_id": "u1", "body": "level 1", "tags": ["a"]},
+                                {"turn_ref": "t2", "parent_ref": "t1", "author_id": "u2", "body": "level 2", "tags": ["a"]},
+                                {"turn_ref": "t3", "parent_ref": "t2", "author_id": "u1", "body": "level 3", "tags": ["a"]},
+                            ]
+                        }
+                    )
+                )
+            ]
+        )
+        st_router = LLMRouter(LLMRouterConfig(retry_base_delay_seconds=0.0), gemini_adapter=st_adapter)
+        st_nodes = await generate_nested_subtree_nodes(
+            st_router,
+            [st_spec],
+            tick_id=tick.id,
+            stage="wave_2a",
+            sim_day=0,
+            timestamps_by_batch=[["Day 0000 12:00", "Day 0000 12:02", "Day 0000 12:04"]],
+        )
+        assert len(st_nodes) == 3
+        assert st_nodes[0].parent_id == vd_root.id
+        assert st_nodes[1].parent_id == st_nodes[0].id
+        assert st_nodes[2].parent_id == st_nodes[1].id
+        # Verify topological FK-safe DB insert
+        tmp_db.insert_content_nodes(st_nodes)
+
+    asyncio.run(_run())

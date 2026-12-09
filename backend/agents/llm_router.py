@@ -5,6 +5,7 @@ import json
 import os
 import random
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +49,7 @@ _GEMINI_SAFETY_CATEGORIES: tuple[str, ...] = (
 _JSON_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", flags=re.IGNORECASE | re.DOTALL
 )
+_UNSET_THINKING: Any = object()
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +75,7 @@ PERSISTED_SETTING_FIELDS: tuple[str, ...] = (
     "story_cache_ttl_minutes",
     "gemini_discourse_thinking_budget",
     "gemini_structured_thinking_budget",
+    "gemini_batch_thinking_budget",
     "crowd_density",
     "openai_base_url",
     "gemini_api_key",
@@ -124,7 +127,8 @@ class LLMRouterConfig(BaseModel):
     context_warning_ratio: float = Field(default=0.80, gt=0.0, le=1.0)
     gemini_safety_threshold: str = "BLOCK_NONE"
     gemini_discourse_thinking_budget: int | None = Field(default=0, ge=0)
-    gemini_structured_thinking_budget: int | None = Field(default=None, ge=0)
+    gemini_structured_thinking_budget: int | None = Field(default=512, ge=0)
+    gemini_batch_thinking_budget: int | None = Field(default=0, ge=0)
     crowd_density: CrowdDensity = "standard"
     max_concurrency: int = Field(default=8, ge=1)
     max_retries: int = Field(default=2, ge=0)
@@ -174,7 +178,10 @@ class LLMRouterConfig(BaseModel):
                 "GEMINI_DISCOURSE_THINKING_BUDGET", 0
             ),
             gemini_structured_thinking_budget=_optional_int_env(
-                "GEMINI_STRUCTURED_THINKING_BUDGET", None
+                "GEMINI_STRUCTURED_THINKING_BUDGET", 512
+            ),
+            gemini_batch_thinking_budget=_optional_int_env(
+                "GEMINI_BATCH_THINKING_BUDGET", 0
             ),
             crowd_density=(
                 raw_cd
@@ -1201,6 +1208,7 @@ class LLMRouter:
         tracker: TickUsageTracker | None = None,
         allow_detached_overflow: bool = False,
         model_override: str | None = None,
+        thinking_budget_override: int | None = _UNSET_THINKING,
     ) -> LLMCallResult[str]:
         return await self._execute_call(
             prompt=prompt,
@@ -1212,6 +1220,7 @@ class LLMRouter:
             tracker=tracker,
             allow_detached_overflow=allow_detached_overflow,
             model_override=model_override,
+            thinking_budget_override=thinking_budget_override,
         )
 
     async def generate_structured(
@@ -1226,6 +1235,7 @@ class LLMRouter:
         tracker: TickUsageTracker | None = None,
         allow_detached_overflow: bool = False,
         model_override: str | None = None,
+        thinking_budget_override: int | None = _UNSET_THINKING,
     ) -> LLMCallResult[T]:
         return await self._execute_call(
             prompt=prompt,
@@ -1237,6 +1247,7 @@ class LLMRouter:
             tracker=tracker,
             allow_detached_overflow=allow_detached_overflow,
             model_override=model_override,
+            thinking_budget_override=thinking_budget_override,
         )
 
     async def _execute_call(
@@ -1251,6 +1262,7 @@ class LLMRouter:
         tracker: TickUsageTracker | None,
         allow_detached_overflow: bool,
         model_override: str | None,
+        thinking_budget_override: int | None = _UNSET_THINKING,
     ) -> LLMCallResult[Any]:
         active_tracker = tracker or self.create_usage_tracker()
         effective_handle = cache_handle
@@ -1292,15 +1304,20 @@ class LLMRouter:
         )
         adapter = self._adapter_for(provider)
         used_cache = effective_handle is not None
-        thinking_budget = (
-            self.config.gemini_discourse_thinking_budget
-            if effective_role in ("cache_story", "discourse")
-            else self.config.gemini_structured_thinking_budget
-        )
+        if thinking_budget_override is not _UNSET_THINKING:
+            thinking_budget = thinking_budget_override
+        else:
+            thinking_budget = (
+                self.config.gemini_discourse_thinking_budget
+                if effective_role in ("cache_story", "discourse")
+                else self.config.gemini_structured_thinking_budget
+            )
 
         async with self._semaphore:
             last_error = ""
             for attempt in range(self.config.max_retries + 1):
+                call_t0 = time.monotonic()
+                rm_name = response_model.__name__ if response_model is not None else "text"
                 try:
                     gen_kwargs: dict[str, Any] = {
                         "model": api_model,
@@ -1310,12 +1327,21 @@ class LLMRouter:
                         "cache_handle": effective_handle,
                         "response_model": response_model,
                     }
-                    if isinstance(adapter, GeminiProviderAdapter):
+                    if isinstance(adapter, GeminiProviderAdapter) or getattr(
+                        adapter, "supports_thinking_budget", False
+                    ):
                         gen_kwargs["thinking_budget"] = thinking_budget
                     resp = await adapter.generate(**gen_kwargs)
                 except Exception as exc:
+                    elapsed_s = time.monotonic() - call_t0
                     last_error = str(exc)
-                    if attempt < self.config.max_retries:
+                    is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    if is_timeout:
+                        active_tracker.record_warning(
+                            f"Timeout ({elapsed_s:.1f}s) on {canonical_model} role={effective_role} "
+                            f"schema={rm_name} prompt_chars={len(prompt)} thinking_budget={thinking_budget}"
+                        )
+                    if not is_timeout and attempt < self.config.max_retries:
                         active_tracker.retry_count += 1
                         delay = self.config.retry_base_delay_seconds * (2**attempt)
                         if delay > 0:
@@ -1323,7 +1349,8 @@ class LLMRouter:
                         continue
                     active_tracker.provider_error_skips += 1
                     active_tracker.record_error(
-                        f"Provider error on {canonical_model}: {last_error}"
+                        f"Provider error on {canonical_model} (role={effective_role}, schema={rm_name}, "
+                        f"prompt_chars={len(prompt)}, elapsed={elapsed_s:.1f}s): {last_error}"
                     )
                     return LLMCallResult(
                         ok=False,
@@ -1333,6 +1360,13 @@ class LLMRouter:
                         model_used=canonical_model,
                         used_cache=used_cache,
                         detached_overflow=detached_overflow,
+                    )
+
+                elapsed_s = time.monotonic() - call_t0
+                if elapsed_s >= 20.0:
+                    active_tracker.record_warning(
+                        f"Slow LLM call ({elapsed_s:.1f}s) on {canonical_model} role={effective_role} "
+                        f"schema={rm_name} prompt_chars={len(prompt)} thinking_budget={thinking_budget}"
                     )
 
                 active_tracker.total_calls += 1

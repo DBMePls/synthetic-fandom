@@ -43,6 +43,10 @@ def test_dynamic_discovery_loads_phase1_cartridges() -> None:
     assert pwitter.metric_capabilities["supports_dislikes"] is False
     assert pwitter.cross_platform_reference_support is True
     assert pwitter.cross_platform_ref_node_type == "quote"
+    assert pwitter.root_volume_multiplier == 3.6
+    assert pwitter.reply_density_multiplier == 1.3
+    assert pwitter.batch_burst_mode == "timeline_burst"
+    assert pwitter.burst_size_range == (5, 7)
 
     # Veddit exact Phase 1 contract
     assert veddit.topology == "nested_tree"
@@ -60,6 +64,10 @@ def test_dynamic_discovery_loads_phase1_cartridges() -> None:
     assert veddit.metric_capabilities["supports_quotes"] is False
     assert veddit.cross_platform_reference_support is True
     assert veddit.cross_platform_ref_node_type == "thread"
+    assert veddit.root_volume_multiplier == 1.0
+    assert veddit.reply_density_multiplier == 2.4
+    assert veddit.batch_burst_mode == "nested_subtree"
+    assert veddit.burst_size_range == (5, 7)
 
     for cartridge in (pwitter, veddit):
         assert set(CANONICAL_WAVE_KEYS).issubset(cartridge.wave_action_weights.keys())

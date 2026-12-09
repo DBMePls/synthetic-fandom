@@ -49,13 +49,21 @@ CARTRIDGE = BaseCartridge(
     outsider_bleed_rate=0.06,
     attention_window_size=6,
     format_constraints=(
-        "Topic-scoped forum with titled root threads and fanwork submissions, plus untitled "
-        "nested comment replies. Longer structured paragraphs are accepted when warranted by "
-        "effort, while brief remarks remain normal inside deep reply chains."
+        "Topic-scoped forum with descriptive titled root threads (questions, [Theory]/Discussion-"
+        "style topics, or sharp observations—not tiny 3-word lowercase fragments) and untitled "
+        "nested comment trees. Comments naturally use forum habits: multi-sentence reasoning, "
+        "direct peer pushback or clarification, occasional tangential side-jokes, and quoting a "
+        "complete clause or sentence with '>' on its own line followed by a blank line (\\n\\n) "
+        "before the reply text (never quote mid-phrase or run the reply onto the same line as "
+        "the quote)."
     ),
     culture_physics=(
-        "Community-bounded discussion boards ranked by net approval and controversy. "
-        "Nested comment trees sustain multi-turn back-and-forth debates, collective consensus "
-        "pressure through voting polarity, and space-specific norms."
+        "Community-bounded discussion boards ranked by net approval and controversy. Distinct "
+        "top-level comment angles branch into nested multi-turn debates, theory breakdowns, "
+        "direct peer rebuttals, and space-specific consensus norms."
     ),
+    root_volume_multiplier=1.0,
+    reply_density_multiplier=2.4,
+    batch_burst_mode="nested_subtree",
+    burst_size_range=(5, 7),
 )

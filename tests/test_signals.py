@@ -166,3 +166,37 @@ def test_extract_chapter_signals_fanfiction_and_fallback() -> None:
         assert any("fell back" in w for w in tracker_ref.warnings)
 
     asyncio.run(_run())
+
+
+def test_focal_anchors_verbatim_verification_and_fallback() -> None:
+    from backend.core.signals import _fallback_verbatim_anchors, _verify_verbatim_anchors
+
+    chapter_text = (
+        "The tide at Port Veren went out three hours early on the night the bell tower cracked.\n\n"
+        "Mara set the brass ledger on his desk while the broken harbor seal sat split through the crown.\n\n"
+        "Three cargo manifests had been crossed out in red chalk beside the missing vessel name.\n\n"
+        "Outside the squall drove the dockworkers under the tarped eaves of the fish market.\n\n"
+        "Nine lanterns moved along the breakwater before the customs cutters broke the chain.\n\n"
+        "Tomas latched the wooden shutter from the inside and stared at the ink on his knuckles."
+    )
+    verified = _verify_verbatim_anchors(
+        [
+            '"the bell tower cracked"',
+            "split through the crown",
+            "totally fabricated paraphrase not in text",
+            "two words",
+            "crossed out in red chalk",
+        ],
+        chapter_text,
+    )
+    assert verified == [
+        "the bell tower cracked",
+        "split through the crown",
+        "crossed out in red chalk",
+    ]
+
+    topped = _fallback_verbatim_anchors(chapter_text, target_count=6, existing=verified)
+    assert len(topped) == 6
+    norm_lower = " ".join(chapter_text.split()).lower()
+    for anchor in topped:
+        assert anchor.lower() in norm_lower

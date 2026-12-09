@@ -679,3 +679,57 @@ def test_implicit_only_cache_create_failure_falls_back_to_verbatim_prefix() -> N
         assert len(tracker.warnings) >= 2
 
     asyncio.run(_run())
+
+
+def test_batch_thinking_budget_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GEMINI_BATCH_THINKING_BUDGET", raising=False)
+    cfg_default = LLMRouterConfig.from_env(load_dotenv_file=False)
+    assert cfg_default.gemini_batch_thinking_budget == 0
+
+    monkeypatch.setenv("GEMINI_BATCH_THINKING_BUDGET", "256")
+    cfg_256 = LLMRouterConfig.from_env(load_dotenv_file=False)
+    assert cfg_256.gemini_batch_thinking_budget == 256
+
+    monkeypatch.setenv("GEMINI_BATCH_THINKING_BUDGET", "none")
+    cfg_none = LLMRouterConfig.from_env(load_dotenv_file=False)
+    assert cfg_none.gemini_batch_thinking_budget is None
+
+    async def _run() -> None:
+        recorded_budgets: list[int | None] = []
+
+        class _ThinkingAwareAdapter(FakeProviderAdapter):
+            supports_thinking_budget = True
+
+            async def generate(self, **kwargs: Any) -> ProviderResponse:
+                recorded_budgets.append(kwargs.pop("thinking_budget", None))
+                return await super().generate(**kwargs)
+
+        adapter = _ThinkingAwareAdapter(
+            responses=[
+                ProviderResponse(text='{"summary": "a", "score": 1}'),
+                ProviderResponse(text='{"summary": "b", "score": 2}'),
+            ]
+        )
+        router = LLMRouter(
+            LLMRouterConfig(
+                gemini_discourse_thinking_budget=0,
+                gemini_batch_thinking_budget=256,
+                retry_base_delay_seconds=0.0,
+            ),
+            gemini_adapter=adapter,
+        )
+        r1 = await router.generate_structured(
+            "batched call",
+            response_model=StrictSampleOutput,
+            role="cache_story",
+            thinking_budget_override=router.config.gemini_batch_thinking_budget,
+        )
+        r2 = await router.generate_structured(
+            "normal call",
+            response_model=StrictSampleOutput,
+            role="cache_story",
+        )
+        assert r1.ok and r2.ok
+        assert recorded_budgets == [256, 0]
+
+    asyncio.run(_run())

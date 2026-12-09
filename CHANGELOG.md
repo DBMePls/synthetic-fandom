@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- Added declarative per-platform ecology fields to `PlatformCartridge` (`root_volume_multiplier`, `reply_density_multiplier`, `batch_burst_mode`, `burst_size_range`) and generalized batched generation to support multi-post timeline bursts (`TimelineBurstSpec`) and nested multi-turn reply subtrees (`NestedSubtreeSpec`), plus smoother high-visibility cast scaling and dedicated megathread subtree participation headroom so standalone threads never starve chapter megathreads.
+- Simplified `broker.py` prompt framing to concise positive behavioral guidance instead of a long list of negative prohibitions, added anti-flanderization self-memory injection (`already_said`) across both single-turn and batched prompts, added configurable `gemini_batch_thinking_budget` (default `0`) and `gemini_structured_thinking_budget` (default `512`), forwarded `supports_thinking_budget` through wrapped LLM adapters, and made per-call timeouts fail fast instead of burning retries.
+- Switched user spawning to small chunks (`chunk_size=6`) seeded with Python-sampled orthogonal handle shapes, bimodal temperament variance, and balanced platform assignment, paired with verbatim chapter `focal_anchors` extraction distributed across caught-up Wave 1 bursts.
+- Overhauled multi-day `time_skip` hiatus ticks to spawn latecomer/binger cohorts (`delta_days >= 3`), spread old-thread revivals across multiple distinct roots with softer recency decay (`0.02`), run scaled multi-day hiatus timeline bursts and nested subtrees, and enforce strict temporal causality (zero backward-in-time replies or quotes).
+- Rebalanced dislike-enabled vote math in `dynamics.py` so normal posts stay positive and ~8–12% of high-friction/contrarian comments land realistically negative (`-2` to `-18`); updated nested subtrees to branch with multiple top-level comments (`parent_ref='ROOT'`), fixed `>` quote spacing and duplicate `Chapter N:` megathread title prefixes, enforced strict `wave_3` knowledge walls (excluding `behind` users from current-chapter bursts and gating current-tick quotes by `outsider_bleed_rate`), prevented self-quoting in thread context and `time_skip_wave`, sharpened declarative Pwitter vs Veddit cultural contrast, and removed 1-note caricature mechanics slots from `spawner.py`.
+- Added `scripts/eval_fandom.py` for repeatable multi-preset simulation runs, per-platform structural/cost metrics, markdown feed dumps, and anonymized blind A/B comparisons.
+
 ## [v1.1.0] - 2026-12-09
 
 - Made Wave 3 cross-platform references rare and earned (~13% chance, restricted to standout locked, ratioed, or high-engagement posts) and scaled fanwork rarity smoothly by project visibility and chapter count.

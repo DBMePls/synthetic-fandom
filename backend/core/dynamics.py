@@ -257,16 +257,22 @@ def compute_participation_budget(
 
     newcomer_share = round(_clamp(0.10 + 0.35 * vis, 0.10, 0.40), 3)
 
-    target_soft_cap = int(35 + 50 * vis)
+    target_soft_cap = int(35 + 50 * vis + max(0.0, (vis - 0.45) * 90.0))
     if chapter_num == 1 or active_sim_count == 0:
         if vis < 0.15:
             spawn_count = max(6, min(10, int(round(5 + vis * 40))))
+        elif vis < 0.40:
+            spawn_count = max(22, min(28, int(round(18 + vis * 22))))
+        elif vis < 0.65:
+            spawn_count = max(28, min(36, int(round(20 + vis * 24))))
         else:
-            spawn_count = max(22, min(32, int(round(18 + vis * 22))))
+            spawn_count = max(38, min(48, int(round(24 + vis * 30))))
     else:
         headroom = max(0, target_soft_cap - active_sim_count)
-        organic_influx = int(round(3 + vis * 9 + (4 if "discovery_spike" in catalysts else 0)))
-        spawn_count = min(max(1, organic_influx), max(2, headroom + 3))
+        organic_influx = int(
+            round(3 + vis * 11 + (4 if "discovery_spike" in catalysts else 0))
+        )
+        spawn_count = min(max(1, organic_influx), max(2, headroom + 4))
         if vis < 0.12 and active_sim_count >= 10 and not catalysts:
             spawn_count = min(spawn_count, 2)
 
@@ -290,19 +296,20 @@ def manage_active_cast(
     catalysts: Sequence[str] = (),
     days_since_last_chapter: int = 0,
     min_cap: int = 35,
-    max_cap: int = 85,
+    max_cap: int = 115,
     protected_user_ids: Collection[str] = (),
     rng: random.Random | None = None,
 ) -> CastRotationResult:
-    """Manage Active Cast Soft Budget (35-85) with dormancy rotation & re-awakening (sim-only)."""
+    """Manage Active Cast Soft Budget (35-115) with dormancy rotation & re-awakening (sim-only)."""
     gen = rng if rng is not None else random
     sim_users = [u for u in users if u.account_role == "sim"]
     active_sim = [u for u in sim_users if not u.is_dormant]
     dormant_sim = [u for u in sim_users if u.is_dormant]
 
-    target_soft_cap = max(
-        min_cap, min(max_cap, int(min_cap + (max_cap - min_cap) * dynamics.visibility))
+    raw_cap = int(
+        min_cap + 50 * dynamics.visibility + max(0.0, (dynamics.visibility - 0.45) * 90.0)
     )
+    target_soft_cap = max(min_cap, min(max_cap, raw_cap))
 
     reawaken_prob = min(
         0.30,
@@ -690,6 +697,16 @@ def compute_pass2_metrics(
         )
         for rid, group in thread_groups.items()
     }
+    neg_rel_pairs: set[tuple[str, str]] = set()
+    for rel in relationships:
+        if rel.affinity < -0.15 and rel.user_a_id != rel.user_b_id:
+            neg_rel_pairs.add((rel.user_a_id, rel.user_b_id))
+            neg_rel_pairs.add((rel.user_b_id, rel.user_a_id))
+    graph_by_id_lookup = {n.id: n for n in graph_nodes}
+    child_authors_by_parent: dict[str, set[str]] = defaultdict(set)
+    for gn in graph_nodes:
+        if gn.parent_id is not None:
+            child_authors_by_parent[gn.parent_id].add(gn.author_id)
 
     results: dict[str, ContentNodeMetrics] = {}
     for node in all_tick_nodes:
@@ -738,32 +755,63 @@ def compute_pass2_metrics(
                 raw_dislikes = int(round(views * gen.uniform(0.004, 0.02)))
                 dislikes = min(max(0, int(likes * 0.15)), max(node.metrics.dislikes or 0, raw_dislikes))
         else:
-            # High friction + heavy quote/reply pile-on depresses like ratio (authentic ratios)
             author_friction = author_frictions.get(node.author_id, 0.5)
-            node_friction = _clamp(0.50 * friction + 0.50 * author_friction)
-            ratio_drag = 1.0 - 0.50 * node_friction * min(
-                1.0, (replies_count + raw_quotes) / 4.0
-            )
-            if caps.get("supports_dislikes") and node_friction >= 0.62:
-                excess_f = (node_friction - 0.62) / 0.38
-                ratio_drag *= max(0.28, 1.0 - 0.58 * excess_f)
-            like_rate = _clamp(0.08 * ratio_drag * gen.uniform(0.70, 1.35), 0.008, 0.25)
-            likes = max(node.metrics.likes, int(round(views * like_rate)))
+            exchange_intensity = min(1.0, (replies_count + raw_quotes) / 4.0)
+            has_hostile_rivalry = False
+            if neg_rel_pairs:
+                if node.parent_id in graph_by_id_lookup:
+                    p_auth = graph_by_id_lookup[node.parent_id].author_id
+                    if (node.author_id, p_auth) in neg_rel_pairs:
+                        has_hostile_rivalry = True
+                if not has_hostile_rivalry:
+                    for ca in child_authors_by_parent.get(node.id, ()):
+                        if (node.author_id, ca) in neg_rel_pairs:
+                            has_hostile_rivalry = True
+                            break
 
-            dislikes = None
             if caps.get("supports_dislikes"):
-                base_dislike = 0.01 + 0.14 * node_friction * (
-                    0.45 + 0.55 * dynamics.volatility
+                controversy = _clamp(
+                    0.38 * friction
+                    + 0.32 * author_friction
+                    + 0.16 * dynamics.volatility
+                    + 0.14 * exchange_intensity
+                    + (0.20 if has_hostile_rivalry else 0.0)
                 )
-                if node_friction >= 0.62:
-                    excess_f = (node_friction - 0.62) / 0.38
-                    base_dislike += (0.045 + 0.095 * excess_f) * (
-                        1.0 + 0.25 * min(3, replies_count)
+                can_backlash = controversy >= 0.52 and (
+                    author_friction >= 0.65 or has_hostile_rivalry
+                )
+                excess = max(0.0, (controversy - 0.52) / 0.48)
+                backlash_prob = (
+                    _clamp(0.14 + 0.38 * excess, 0.0, 0.52)
+                    if can_backlash
+                    else 0.0
+                )
+                is_downvoted = can_backlash and gen.random() < backlash_prob
+                if is_downvoted:
+                    ratio_drag = max(0.45, 1.0 - 0.40 * excess)
+                    like_rate = _clamp(0.065 * ratio_drag * gen.uniform(0.70, 1.25), 0.012, 0.18)
+                    likes = max(node.metrics.likes, int(round(views * like_rate)))
+                    max_neg = 22 if has_hostile_rivalry else 18
+                    neg_margin = max(
+                        2,
+                        min(max_neg, int(round((2 + 14 * excess) * gen.uniform(0.7, 1.25)))),
                     )
-                dislike_rate = _clamp(base_dislike * gen.uniform(0.75, 1.35), 0.0, 0.38)
-                dislikes = max(
-                    node.metrics.dislikes or 0, int(round(views * dislike_rate))
-                )
+                    dislikes = max(node.metrics.dislikes or 0, likes + neg_margin)
+                else:
+                    ratio_drag = 1.0 - 0.20 * controversy * exchange_intensity
+                    like_rate = _clamp(0.085 * ratio_drag * gen.uniform(0.75, 1.35), 0.02, 0.25)
+                    likes = max(1, node.metrics.likes, int(round(views * like_rate)))
+                    dislike_ratio = gen.uniform(0.03, 0.20 + 0.16 * controversy)
+                    dislikes = min(
+                        max(0, likes - 1),
+                        max(node.metrics.dislikes or 0, int(round(likes * dislike_ratio))),
+                    )
+            else:
+                node_friction = _clamp(0.50 * friction + 0.50 * author_friction)
+                ratio_drag = 1.0 - 0.50 * node_friction * exchange_intensity
+                like_rate = _clamp(0.08 * ratio_drag * gen.uniform(0.70, 1.35), 0.008, 0.25)
+                likes = max(node.metrics.likes, int(round(views * like_rate)))
+                dislikes = None
 
         reposts: int | None = None
         if caps.get("supports_reposts"):
@@ -1076,6 +1124,28 @@ def compute_time_skip_budget(
         round_1_count=round_1_count,
         round_2_count=round_2_count,
     )
+
+
+def compute_time_skip_latecomer_count(
+    dynamics: ProjectDynamics,
+    *,
+    delta_days: int,
+    active_sim_count: int,
+    last_chapter_num: int,
+    catalysts: Sequence[str] = (),
+    rng: random.Random | None = None,
+) -> int:
+    """Return number of latecomer/binger accounts to spawn during a multi-day time skip."""
+    if delta_days < 3 or last_chapter_num < 1 or active_sim_count < 4:
+        return 0
+    gen = rng if rng is not None else random
+    vis = _clamp(dynamics.visibility, 0.02, 0.98)
+    raw = (1.0 + 0.95 * math.log1p(delta_days / 3.0)) * (0.80 + 1.85 * vis)
+    if "discovery_spike" in catalysts or "nostalgia_revival" in catalysts:
+        raw += 1.0
+    raw *= gen.uniform(0.85, 1.15)
+    cap = min(10, max(2, active_sim_count // 3))
+    return max(1, min(cap, int(round(raw))))
 
 
 @dataclass

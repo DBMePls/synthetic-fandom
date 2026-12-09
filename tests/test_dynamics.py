@@ -242,56 +242,91 @@ def test_two_pass_metrics_and_reputation_exclusions(tmp_db: Database) -> None:
 def test_high_friction_dislike_enabled_nodes_produce_negative_net_scores(
     tmp_db: Database,
 ) -> None:
+    from backend.core.models import UserRelationship
+
     p = tmp_db.create_project("Controversial Story", "original", "mid")
     u_hot = tmp_db.insert_user(
-        make_sim_user(p.id, "hot_take", temperament=UserTemperament(friction=0.95))
+        make_sim_user(p.id, "hot_take", temperament=UserTemperament(friction=0.92))
+    )
+    u_rival = tmp_db.insert_user(
+        make_sim_user(p.id, "rival_fan", temperament=UserTemperament(friction=0.88))
     )
     u_chill = tmp_db.insert_user(
-        make_sim_user(p.id, "chill_fan", temperament=UserTemperament(friction=0.12))
+        make_sim_user(p.id, "chill_fan", temperament=UserTemperament(friction=0.15))
     )
     tick = tmp_db.create_tick(p.id, "chapter_drop", start_sim_day=0, sim_day=1, chapter_num=1)
     vd = get_cartridge("veddit")
     vd_space = next(s for s in tmp_db.list_spaces(p.id) if s.platform_id == "veddit")
 
-    root = make_content_node(
-        p,
-        tick,
-        u_hot.id,
-        node_id="vd_root",
-        platform_id="veddit",
-        space_id=vd_space.space_id,
-        node_type="thread",
-        title="Polarizing Take",
-    )
-    hot_reply = make_content_node(
-        p,
-        tick,
-        u_hot.id,
-        node_id="vd_hot_rep",
-        platform_id="veddit",
-        space_id=vd_space.space_id,
-        node_type="reply",
-        parent_id="vd_root",
-        root_id="vd_root",
-    )
-    chill_reply = make_content_node(
-        p,
-        tick,
-        u_chill.id,
-        node_id="vd_chill_rep",
-        platform_id="veddit",
-        space_id=vd_space.space_id,
-        node_type="reply",
-        parent_id="vd_root",
-        root_id="vd_root",
-    )
-    m2 = compute_pass2_metrics(
-        [root, hot_reply, chill_reply],
-        dynamics=p.dynamics.model_copy(update={"volatility": 0.65}),
-        author_reputations={u_hot.id: 0.5, u_chill.id: 1.0},
-        author_frictions={u_hot.id: 0.95, u_chill.id: 0.12},
+    # 1. Normal/moderate users stay 100% positive; high-friction contrarians stay mostly positive with occasional modest negatives (-2..-18)
+    calm_chill = [
+        make_content_node(
+            p, tick, u_chill.id, node_id=f"chill_{i}", platform_id="veddit",
+            space_id=vd_space.space_id, node_type="thread", title=f"Chill take {i}",
+        )
+        for i in range(15)
+    ]
+    m_chill = compute_pass2_metrics(
+        calm_chill,
+        dynamics=p.dynamics.model_copy(update={"volatility": 0.45}),
+        author_reputations={u_chill.id: 1.0},
+        author_frictions={u_chill.id: 0.15},
         cartridges={"veddit": vd},
+        rng=random.Random(10),
+    )
+    assert all(
+        m_chill[f"chill_{i}"].likes - (m_chill[f"chill_{i}"].dislikes or 0) > 0
+        for i in range(15)
+    )
+
+    calm_nodes = [
+        make_content_node(
+            p, tick, u_hot.id, node_id=f"calm_{i}", platform_id="veddit",
+            space_id=vd_space.space_id, node_type="thread", title=f"Normal take {i}",
+        )
+        for i in range(25)
+    ]
+    m_calm = compute_pass2_metrics(
+        calm_nodes,
+        dynamics=p.dynamics.model_copy(update={"volatility": 0.45}),
+        author_reputations={u_hot.id: 1.0},
+        author_frictions={u_hot.id: 0.92},
+        cartridges={"veddit": vd},
+        rng=random.Random(11),
+    )
+    calm_nets = [m_calm[f"calm_{i}"].likes - (m_calm[f"calm_{i}"].dislikes or 0) for i in range(25)]
+    assert sum(1 for net in calm_nets if net > 0) >= 16
+    assert min(calm_nets) >= -18
+
+    # 2. Genuinely high-controversy / hostile-rivalry clash can produce modest negative scores (-2..-25)
+    root = make_content_node(
+        p, tick, u_hot.id, node_id="vd_root", platform_id="veddit",
+        space_id=vd_space.space_id, node_type="thread", title="Polarizing Take",
+    )
+    clash_replies = [
+        make_content_node(
+            p, tick, u_rival.id if i % 2 == 0 else u_hot.id, node_id=f"vd_rep_{i}",
+            platform_id="veddit", space_id=vd_space.space_id, node_type="reply",
+            parent_id="vd_root", root_id="vd_root",
+        )
+        for i in range(12)
+    ]
+    rels = [
+        UserRelationship(
+            project_id=p.id, user_a_id=u_hot.id, user_b_id=u_rival.id,
+            interaction_count=4, affinity=-0.75, memory_note="Bitter rivals", last_sim_day=1,
+        )
+    ]
+    m2 = compute_pass2_metrics(
+        [root, *clash_replies],
+        dynamics=p.dynamics.model_copy(update={"volatility": 0.78}),
+        author_reputations={u_hot.id: 0.5, u_rival.id: 0.5, u_chill.id: 1.0},
+        author_frictions={u_hot.id: 0.92, u_rival.id: 0.88, u_chill.id: 0.15},
+        cartridges={"veddit": vd},
+        relationships=rels,
         rng=random.Random(7),
     )
-    hot_net = m2["vd_hot_rep"].likes - (m2["vd_hot_rep"].dislikes or 0)
-    assert hot_net < 0
+    clash_nets = [m2[n.id].likes - (m2[n.id].dislikes or 0) for n in [root, *clash_replies]]
+    neg_nets = [net for net in clash_nets if net < 0]
+    assert len(neg_nets) >= 1
+    assert all(-25 <= net < 0 for net in neg_nets)

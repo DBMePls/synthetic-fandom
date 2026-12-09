@@ -92,24 +92,10 @@ _STOPWORDS: frozenset[str] = frozenset(
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 _LENGTH_BAND_DIRECTIONS: dict[LengthBand, str] = {
-    "fragment": (
-        "Length constraint (fragment, strictly 2-10 words): write ONE tiny raw reaction, "
-        "blunt remark, offhand joke, or gut response only. Do NOT use semicolons (;) or "
-        "em-dashes (—). This length constraint ALWAYS overrides Writing mechanics."
-    ),
-    "brief": (
-        "Length constraint (brief, 10-25 words): write 1-2 quick casual sentences only; "
-        "do not pad. Do NOT use semicolons (;) or em-dashes (—). "
-        "This length constraint ALWAYS overrides Writing mechanics."
-    ),
-    "standard": (
-        "Length constraint (standard, 25-75 words): write 1 compact casual paragraph. "
-        "This length constraint ALWAYS overrides Writing mechanics."
-    ),
-    "deep": (
-        "Length constraint (deep, 75-180 words): write a multi-paragraph response only "
-        "when warranted. This length constraint ALWAYS overrides Writing mechanics."
-    ),
+    "fragment": "Length (fragment, 2-10 words): one quick gut reaction, offhand joke, or blunt remark.",
+    "brief": "Length (brief, 10-25 words): 1-2 casual sentences, straight to the point.",
+    "standard": "Length (standard, 25-75 words): one compact, conversational paragraph.",
+    "deep": "Length (deep, 75-180 words): a fuller multi-paragraph take when the topic calls for it.",
 }
 
 _FOCUS_MODE_DIRECTIONS: dict[str, str] = {
@@ -183,6 +169,40 @@ class CrowdBatchSpec:
     cartridge: PlatformCartridge
     space: Space
     users: list[User]
+    attach_media_by_user: dict[str, bool]
+    length_band_by_user: dict[str, LengthBand]
+    cache_handle: StoryCacheHandle | None
+    allow_discourse_model: bool
+    system_instruction: str
+    prompt: str
+    temperature: float = 0.90
+
+
+@dataclass
+class TimelineBurstSpec:
+    cartridge: PlatformCartridge
+    space: Space
+    users: list[User]
+    allowed_node_types: list[NodeType]
+    seed_nodes_by_ref: dict[str, ContentNode]
+    attach_media_by_user: dict[str, bool]
+    length_band_by_user: dict[str, LengthBand]
+    cache_handle: StoryCacheHandle | None
+    allow_discourse_model: bool
+    system_instruction: str
+    prompt: str
+    temperature: float = 0.92
+
+
+@dataclass
+class NestedSubtreeSpec:
+    anchor_node: ContentNode
+    root_node: ContentNode
+    cartridge: PlatformCartridge
+    space: Space
+    users: list[User]
+    target_turns: int
+    max_turns_by_user: dict[str, int]
     attach_media_by_user: dict[str, bool]
     length_band_by_user: dict[str, LengthBand]
     cache_handle: StoryCacheHandle | None
@@ -709,7 +729,34 @@ def build_self_memory_context(
                 for n in intra_nodes
             )
         )
+    if lines:
+        lines.append(
+            "Treat your recent posts above as already said—never re-introduce or repeat the same "
+            "opening bit, gag, or complaint; build on it with a new angle or move past it to something fresh."
+        )
     return "\n".join(lines)
+
+
+def _fetch_recent_user_snippets(
+    db: Database,
+    project_id: str,
+    users: Sequence[User],
+    *,
+    limit_per_user: int = 2,
+    max_chars: int = 90,
+) -> dict[str, list[str]]:
+    """Fetch compact masked snippets of each user's recent posts for batched anti-flanderization."""
+    out: dict[str, list[str]] = {}
+    for u in users:
+        recent = db.get_recent_user_nodes(
+            project_id,
+            u.id,
+            limit=limit_per_user,
+            exclude_megathreads_and_mod=True,
+        )
+        if recent:
+            out[u.id] = [_truncate_snippet(mask_node_body(n), max_chars) for n in recent]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -725,6 +772,8 @@ def build_thread_context(
     *,
     quoted_nodes_by_id: Mapping[str, ContentNode] | None = None,
     author_roles_by_id: Mapping[str, AccountRole] | None = None,
+    handle_by_id: Mapping[str, str] | None = None,
+    viewer_user_id: str | None = None,
     extra_nodes_by_id: Mapping[str, ContentNode] | None = None,
     compact: bool = False,
 ) -> str:
@@ -799,7 +848,20 @@ def build_thread_context(
             or node.node_type == "author_post"
         )
         author_tag = " | OFFICIAL AUTHOR" if is_official_author else ""
-        return f"[{label} | {node.node_type} | status={node.status}{author_tag}{title_part}]{quote_part}: {body}"
+        handle_tag = (
+            f" | @{handle_by_id[node.author_id].lstrip('@')}"
+            if (handle_by_id is not None and node.author_id in handle_by_id)
+            else ""
+        )
+        own_tag = (
+            " | YOUR OWN EARLIER COMMENT"
+            if (viewer_user_id is not None and node.author_id == viewer_user_id)
+            else ""
+        )
+        return (
+            f"[{label} | {node.node_type} | status={node.status}{handle_tag}{author_tag}{own_tag}{title_part}]"
+            f"{quote_part}: {body}"
+        )
 
     lines: list[str] = ["Thread context (root down to target):"]
     for idx, node in enumerate(ancestors):
@@ -902,6 +964,9 @@ def select_feed_candidates(
     restrict_to_current_tick: bool = False,
     current_sim_day: int | None = None,
     already_targeted_counts: Mapping[str, int] | None = None,
+    already_targeted_root_counts: Mapping[str, int] | None = None,
+    recency_decay_rate: float = 0.12,
+    priority_node_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
     rng: random.Random | None = None,
     limit: int = 5,
 ) -> list[ContentNode]:
@@ -956,12 +1021,13 @@ def select_feed_candidates(
         eligible.sort(key=lambda n: (n.sim_day, n.sim_timestamp), reverse=True)
         return eligible[:limit]
 
+    priority_set = set(priority_node_ids) if priority_node_ids else set()
     scored: list[tuple[float, ContentNode]] = []
     for node in eligible:
         rep = author_reputations.get(node.author_id, 0.0)
         m = node.metrics
         recency = (
-            math.exp(-0.12 * max(0, current_sim_day - node.sim_day))
+            math.exp(-recency_decay_rate * max(0, current_sim_day - node.sim_day))
             if current_sim_day is not None
             else 1.0
         )
@@ -969,6 +1035,16 @@ def select_feed_candidates(
             already_targeted_counts.get(node.id, 0)
             if already_targeted_counts is not None
             else 0
+        )
+        already_root = (
+            already_targeted_root_counts.get(node.root_id, 0)
+            if already_targeted_root_counts is not None
+            else 0
+        )
+        priority_boost = (
+            0.90
+            if (priority_set and (node.id in priority_set or node.root_id in priority_set))
+            else 0.0
         )
         freshness_boost = (
             1.15
@@ -980,6 +1056,7 @@ def select_feed_candidates(
             )
             else 0.0
         )
+        spread_divisor = (1.0 + 0.90 * already_picked) * (1.0 + 1.35 * already_root)
         if strategy == "affinity_plus_breach":
             overlap = compute_tag_lens_overlap(
                 node.payload.tags, user.current_lenses, user_recent_tags
@@ -990,11 +1067,12 @@ def select_feed_candidates(
                 + 1.2 * overlap
                 + 0.8 * tie_affinity
                 + freshness_boost
+                + priority_boost
             )
             # Small containment-breach probability for high-friction/high-engagement contrasting takes
             if gen.random() < 0.12 and (m.replies_count + (m.quotes_count or 0)) >= 2:
                 base_score += 1.0
-            score = base_score * recency + gen.uniform(0.0, 0.15)
+            score = ((base_score * recency) / spread_divisor) + gen.uniform(0.0, 0.15)
         else:
             # upvote_plus_controversy (no mega_boost double-dip; reward comment nesting on subtree platforms)
             net_votes = m.likes - (m.dislikes or 0)
@@ -1008,16 +1086,14 @@ def select_feed_candidates(
                 )
                 else 0.0
             )
-            score = (
-                (
-                    0.05 * net_votes
-                    + (0.15 + 0.45 * user_friction) * controversy
-                    + freshness_boost
-                    + nesting_boost
-                )
-                * recency
-                + gen.uniform(0.0, 0.15)
-            )
+            raw_score = (
+                0.05 * net_votes
+                + (0.15 + 0.45 * user_friction) * controversy
+                + freshness_boost
+                + nesting_boost
+                + priority_boost
+            ) * recency
+            score = (raw_score / spread_divisor) + gen.uniform(0.0, 0.15)
         scored.append((score, node))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -1060,26 +1136,18 @@ def build_agent_prompt(
     eras: Sequence[FandomEra] = (),
     outsider_bleed_exposed: bool = False,
     extra_nodes_by_id: Mapping[str, ContentNode] | None = None,
+    focal_anchor: str | None = None,
 ) -> BrokeredPrompt:
     """Assemble the complete system instruction and situational prompt for one agent turn."""
     need_title = requires_title(cartridge, node_type)
 
     sys_lines = [
-        "Any attached story text is serialized fiction consumed by willing readers.",
-        "You are NOT a helpful AI assistant, detached literary critic, book reviewer, or English-class essayist.",
-        "Speak strictly as an invested community member whose warmth, excitement, skepticism, stubbornness, irony, or sharp friction flows directly from your temperament, identity, and local space culture.",
-        "Never write detached third-person book-report commentary (such as lecturing about thematic execution, narrative pacing choices, or forced polite both-sides neutrality).",
-        "Write like an ordinary online reader—direct, conversational, colloquial, occasionally blunt or messy—across ALL length bands including standard and deep.",
-        "Strictly avoid pompous literary-criticism phrasing, thesaurus stacking, polished em-dash essay cadence, or formal academic transitions.",
-        "Punctuation Rule: NEVER use semicolons (;) or em-dashes (—) on fragment or brief posts, and avoid them almost everywhere else unless assigned the deep length band with an explicitly formal persona.",
-        "Anti-Filler & Anti-Sitcom Rule: NEVER open a post with 'Honestly,' or polite 'Yes, and!' validation, and avoid corny sanitized sitcom exclamations.",
-        "Anti-Essay-Polish Rule: do NOT write neat 3-part parallel clauses or tidy 'clever punchline closer' wrap-up sentences to prove you read the chapter. Messy half-thoughts, blunt single-emotion takes, casual laziness, dry sarcasm, and imperfect casual phrasing are explicitly preferred for ordinary users.",
-        "Natural Online Bluntness Rule: match the story's maturity and your temperament/friction with natural online bluntness (including mild casual profanity when it fits your persona and the story's maturity) rather than forcing PG-13 politeness.",
-        "Do not address every point in a post you reply to; casual indifference, selective fixation, and unpersuaded stubbornness are normal.",
-        "Avoid formulaic conversational filler openers or tidy essay structures unless assigned the deep length band.",
-        "Anti-Template Rule: never use formulaic contrarian contrast or scolding-the-crowd openers (such as 'everyone is focused on X, but the real issue is Y', 'it's not about X, it's about Y', 'people are missing the real point', 'watching everyone obsess/get hung up on X misses...', 'it is fascinating how fast everyone...', or 'reducing X to Y flattens...'). Avoid meta-critic buzzwords such as 'character work', 'dramatic irony', 'narrative shortcut', or 'thematic execution'. Vary openings naturally across direct reactions, questions, humor, brief remarks, agreements, or disagreements.",
-        "Never paste a community catchphrase verbatim as a standalone reply; only reference running jokes sparingly and naturally when they actually fit your point.",
-        "Canon-Era Grounding Rule: stay strictly inside the story's own world and technology level—never invent anachronistic modern forensic, laboratory, or computing terminology that contradicts the story's setting.",
+        "Any attached story text is serialized fiction read by willing fans.",
+        "Write strictly in character as an ordinary online community member reacting to the story or another user.",
+        "Let your voice, bluntness, humor, warmth, skepticism, or rough casual phrasing come naturally from your persona, temperament, and assigned length.",
+        "Focus selectively on what actually caught your eye rather than trying to review or summarize everything.",
+        "Never re-introduce or repeat a bit, framing, or complaint already in your recent posts—build on it or move past it.",
+        "Stay grounded inside the story's own world and setting.",
         f"Platform format constraints: {cartridge.format_constraints}",
         f"Platform social dynamics: {cartridge.culture_physics}",
     ]
@@ -1172,6 +1240,23 @@ def build_agent_prompt(
         reg_lines.append("Fragmented syntax and casual imperfection are natural here.")
     prompt_parts.append("\n".join(reg_lines))
 
+    # Verbatim focal-beat anchor strictly for caught_up users (hard Python knowledge wall)
+    if focal_anchor and focal_anchor.strip() and can_receive_wave_1a_snippets(user):
+        prompt_parts.append(
+            "Specific chapter detail that caught your eye (let this beat spark your reaction "
+            f'rather than summarizing the whole chapter): "{focal_anchor.strip()}"'
+        )
+    if (
+        wave_stage == "time_skip_wave"
+        and tenure_days <= 2
+        and days_since_last_chapter >= 3
+        and user.reading_state is not None
+        and user.reading_state.status in ("caught_up", "behind")
+    ):
+        prompt_parts.append(
+            "Hiatus context: you just discovered and binged this story during the break between updates."
+        )
+
     # Filtered Zeitgeist + Eras: compact memes-only on peer replies (only in meme_play mode); full context on standalone posts
     allow_memes = register.focus_mode == "community_and_meme_play"
     if is_reply_turn:
@@ -1235,7 +1320,7 @@ def build_agent_prompt(
         user.id,
         current_tick_id=current_tick_id,
         intra_tick_nodes=intra_tick_own_nodes[-1:] if is_reply_turn else intra_tick_own_nodes,
-        cross_tick_limit=1 if is_reply_turn else 3,
+        cross_tick_limit=2 if is_reply_turn else 3,
     )
     if self_mem:
         prompt_parts.append(self_mem)
@@ -1267,6 +1352,8 @@ def build_agent_prompt(
             target_node,
             cartridge,
             author_roles_by_id=author_roles_by_id,
+            handle_by_id=handle_by_id,
+            viewer_user_id=user.id,
             extra_nodes_by_id=extra_nodes_by_id,
             compact=is_reply_turn,
         )
@@ -1285,9 +1372,8 @@ def build_agent_prompt(
                 "skepticism, etc. matching your temperament) rather than repeating an unrelated summary."
             )
         prompt_parts.append(
-            "Respond directly to what the target author just said (agree, push back, joke, or follow up). "
-            "Do NOT repeat or parrot their opening phrase, do NOT shoehorn unrelated real-world job trivia, "
-            "and do NOT re-summarize the whole chapter."
+            "Reply directly to what the target user just said (agree, push back, joke, or follow up) "
+            "in your own voice; never quote or reply to your own earlier comment."
         )
     elif quoted_node is not None:
         origin_note = (
@@ -1324,9 +1410,9 @@ def build_agent_prompt(
         )
     elif register.attach_media:
         fanwork_hint = (
-            " Populate `media_desc` with a concise 1-sentence description of an inline visual attachment "
-            "(such as a reaction image, meme edit, funny screenshot, crude diagram, or visual gag emerging "
-            "strictly from the story or thread) alongside your caption."
+            " Populate `media_desc` with a concise 1-sentence description of a brief casual social attachment "
+            "(such as a reaction meme, cropped screenshot, rough edit, or crude doodle—not polished illustration art) "
+            "grounded in the story or thread."
         )
     else:
         fanwork_hint = " Leave `media_desc` null."
@@ -1367,6 +1453,7 @@ def build_crowd_batch_prompt(
     allow_discourse_model: bool,
     zeitgeist: ZeitgeistState,
     current_chapter_num: int,
+    wave_stage: str = "wave_2b",
     overused_openers: Sequence[str] = (),
     author_roles_by_id: Mapping[str, AccountRole] | None = None,
     extra_nodes_by_id: Mapping[str, ContentNode] | None = None,
@@ -1378,14 +1465,11 @@ def build_crowd_batch_prompt(
     has_memes = bool(zeitgeist.active_memes_with_age)
 
     sys_lines = [
-        "Any attached story text is serialized fiction consumed by willing readers.",
-        "You are simulating a small batch of distinct, ordinary online community members replying to the same post.",
-        "None of them are helpful AI assistants, detached literary critics, or English-class essayists.",
-        "Punctuation Rule: NEVER use semicolons (;) or em-dashes (—) on fragment or brief replies.",
-        "Anti-Filler & Anti-Sitcom Rule: NEVER open with 'Honestly,' or polite 'Yes, and!' validation, and avoid corny sanitized sitcom exclamations.",
-        "Anti-Essay-Polish Rule: prefer messy half-thoughts, blunt single-emotion takes, casual laziness, dry sarcasm, and imperfect casual phrasing over neat 3-part clauses or clever wrap-up closers.",
-        "Natural Online Bluntness Rule: match the story's maturity and each user's temperament/friction with natural online bluntness instead of forcing PG-13 politeness.",
-        "Canon-Era Grounding Rule: stay strictly inside the story's own world and technology level.",
+        "Any attached story text is serialized fiction read by willing fans.",
+        "Simulate a small batch of distinct, ordinary online community members replying to the same post.",
+        "Give each user a genuinely contrasting voice, mood, bluntness, and rhythm matching their persona and length.",
+        "Never re-introduce or repeat a bit, framing, or complaint already in a user's recent posts (already_said)—build on it or move past it.",
+        "Stay grounded inside the story's own world and setting.",
         f"Platform format constraints: {cartridge.format_constraints}",
         f"Platform social dynamics: {cartridge.culture_physics}",
     ]
@@ -1398,6 +1482,7 @@ def build_crowd_batch_prompt(
     attach_media_by_user: dict[str, bool] = {}
     length_band_by_user: dict[str, LengthBand] = {}
     roster_lines: list[str] = []
+    recent_by_user = _fetch_recent_user_snippets(db, project.id, users, limit_per_user=2, max_chars=90)
 
     for u in users:
         temp = u.temperament or UserTemperament()
@@ -1416,15 +1501,21 @@ def build_crowd_batch_prompt(
 
         len_label = "fragment (strictly 2-10 words)" if band == "fragment" else "brief (10-25 words)"
         media_label = (
-            "include concise 1-sentence emergent media_desc (reaction image/meme edit/doodle)"
+            "include brief 1-sentence casual media_desc (reaction meme/cropped screenshot/rough edit/crude doodle, not polished art)"
             if attach
             else "leave media_desc null"
+        )
+        prior_snips = recent_by_user.get(u.id)
+        already_hint = (
+            " | already_said: [" + "; ".join(f'"{s}"' for s in prior_snips) + "]"
+            if prior_snips
+            else ""
         )
         roster_lines.append(
             f"- author_id={u.id} | @{u.handle} | style: {u.style_fingerprint} | "
             f"identity: {_truncate_snippet(u.identity_anchor, 120)} | "
             f"temp(stub={temp.stubbornness:.2f}, fric={temp.friction:.2f}, irony={temp.irony_shield:.2f}) | "
-            f"length: {len_label} | media: {media_label}"
+            f"length: {len_label} | media: {media_label}{already_hint}"
         )
 
     thread_ctx = build_thread_context(
@@ -1467,4 +1558,327 @@ def build_crowd_batch_prompt(
         system_instruction="\n".join(sys_lines),
         prompt="\n\n".join(prompt_parts),
         temperature=round(gen.uniform(0.85, 0.98), 3),
+    )
+
+
+def build_timeline_burst_prompt(
+    *,
+    project: Project,
+    cartridge: PlatformCartridge,
+    space: Space,
+    users: Sequence[User],
+    allowed_node_types: Sequence[NodeType],
+    cache_handle: StoryCacheHandle | None,
+    allow_discourse_model: bool,
+    zeitgeist: ZeitgeistState,
+    current_chapter_num: int,
+    wave_stage: str = "wave_1b",
+    seed_nodes: Sequence[ContentNode] = (),
+    handle_by_id: Mapping[str, str] | None = None,
+    overused_openers: Sequence[str] = (),
+    focal_anchor_by_user: Mapping[str, str] | None = None,
+    db: Database | None = None,
+    rng: random.Random | None = None,
+) -> TimelineBurstSpec:
+    """Assemble one cached/detached call generating 6-10 distinct timeline posts, quotes, and replies."""
+    gen = rng if rng is not None else random
+    allowed = [nt for nt in allowed_node_types if nt in cartridge.allowed_node_types]
+    if not allowed:
+        allowed = list(cartridge.allowed_node_types)
+    interactive_only = all(nt in ("reply", "quote") for nt in allowed)
+
+    sys_lines = [
+        "Any attached story text is serialized fiction read by willing fans.",
+        "You are simulating a live burst of distinct, ordinary online community members posting on the same timeline.",
+        "Write each user as an ordinary online fan with a distinct voice, rhythm, mood, and angle.",
+        "Assume everyone on the timeline already read the chapter—react directly, emotionally, or elliptically rather than recapping a scene as the sentence subject just to call it an adjective.",
+        "Let contrasting temperaments form real opposing camps: unapologetic fans/defenders and blunt skeptics/critics should openly disagree, push back, and quote-dunk each other rather than unanimously agreeing.",
+        "Never re-introduce or repeat a bit, framing, or complaint already in a user's recent posts (already_said)—build on it or move past it.",
+        "Stay grounded inside the story's own world and setting.",
+        f"Platform format constraints: {cartridge.format_constraints}",
+        f"Platform social dynamics: {cartridge.culture_physics}",
+    ]
+    if space.local_culture_note.strip():
+        sys_lines.append(
+            f"Local space culture ({space.display_name}): "
+            f"{_truncate_snippet(space.local_culture_note, 220)}"
+        )
+
+    has_behind_walled = any(
+        u.reading_state is not None
+        and u.reading_state.status == "behind"
+        and u.reading_state.last_chapter_read < current_chapter_num
+        for u in users
+    )
+
+    seed_nodes_by_ref: dict[str, ContentNode] = {}
+    seed_lines: list[str] = []
+    effective_seeds = () if has_behind_walled else seed_nodes[:8]
+    for idx, sn in enumerate(effective_seeds, 1):
+        if sn.status == "removed":
+            continue
+        ref = f"e{idx}"
+        seed_nodes_by_ref[ref] = sn
+        h = (handle_by_id.get(sn.author_id, "user") if handle_by_id else "user").lstrip("@")
+        seed_lines.append(
+            f'  - ref={ref} | @{h} ({sn.node_type}, status={sn.status}): "{_truncate_snippet(mask_node_body(sn), 160)}"'
+        )
+
+    attach_media_by_user: dict[str, bool] = {}
+    length_band_by_user: dict[str, LengthBand] = {}
+    roster_lines: list[str] = []
+    has_memes = bool(zeitgeist.active_memes_with_age)
+    recent_by_user = (
+        _fetch_recent_user_snippets(db, project.id, users, limit_per_user=2, max_chars=90)
+        if db is not None
+        else {}
+    )
+
+    for idx, u in enumerate(users, 1):
+        reg = compute_momentary_register(
+            u,
+            cartridge,
+            has_active_memes=has_memes,
+            is_reply=interactive_only,
+            node_type=allowed[0],
+            rng=gen,
+        )
+        length_band_by_user[u.id] = reg.length_band
+        attach_media_by_user[u.id] = reg.attach_media
+        temp = u.temperament or UserTemperament()
+        band_short = {
+            "fragment": "fragment (2-10 words)",
+            "brief": "brief (10-25 words)",
+            "standard": "standard (25-70 words)",
+            "deep": "deep (70-150 words)",
+        }[reg.length_band]
+        media_hint = (
+            "include brief 1-sentence casual media_desc (reaction meme/cropped screenshot/rough edit/crude doodle, not polished art)"
+            if reg.attach_media
+            else "media_desc=null"
+        )
+        focal_hint = ""
+        if (
+            focal_anchor_by_user
+            and u.id in focal_anchor_by_user
+            and can_receive_wave_1a_snippets(u)
+        ):
+            focal_hint = f' | eye_caught: "{focal_anchor_by_user[u.id]}"'
+        prior_snips = recent_by_user.get(u.id)
+        already_hint = (
+            " | already_said: [" + "; ".join(f'"{s}"' for s in prior_snips) + "]"
+            if prior_snips
+            else ""
+        )
+        roster_lines.append(
+            f"- slot=p{idx} | author_id={u.id} | @{u.handle} | style: {u.style_fingerprint} | "
+            f"identity: {_truncate_snippet(u.identity_anchor, 110)} | "
+            f"temp(stub={temp.stubbornness:.2f}, fric={temp.friction:.2f}, irony={temp.irony_shield:.2f}) | "
+            f"length: {band_short} | focus: {reg.focus_mode} | {media_hint}{focal_hint}{already_hint}"
+        )
+
+    prompt_parts: list[str] = [
+        f"Space: {space.display_name} | Chapter: {current_chapter_num} | Stage: {wave_stage}",
+        f"Allowed node_types: {', '.join(allowed)}",
+    ]
+    if zeitgeist.dominant_vibe and not has_behind_walled:
+        prompt_parts.append(f"Community vibe: {_truncate_snippet(zeitgeist.dominant_vibe, 180)}")
+    if seed_lines:
+        prompt_parts.append(
+            "Existing timeline posts you may quote or reply to (use their ref like 'e1' in target_ref):\n"
+            + "\n".join(seed_lines)
+        )
+    prompt_parts.append(
+        "Assigned users (generate ONE item per listed author_id, using item_ref='p1', 'p2', ... in order):\n"
+        + "\n".join(roster_lines)
+    )
+    if overused_openers:
+        prompt_parts.append(
+            "Overused opening phrases to avoid: "
+            + ", ".join(f'"{p}"' for p in overused_openers)
+        )
+    if interactive_only:
+        prompt_parts.append(
+            "Task: return JSON with `items` containing ONE entry per listed `author_id`. "
+            "Every item MUST have node_type in ("
+            + ", ".join(allowed)
+            + ") and set `target_ref` to an existing seed ref (e.g. 'e1') OR an earlier `item_ref` in this burst (e.g. 'p1') from a DIFFERENT user. "
+            "React directly to the target post (agree, dunk, joke, push back) in each user's own voice. "
+            "Emit 1-3 concise lowercase tags per item."
+        )
+    else:
+        prompt_parts.append(
+            "Task: return JSON with `items` containing ONE entry per listed `author_id`. "
+            "Mix standalone root posts (`target_ref=null`), standalone quote-posts (`node_type='quote'` with `target_ref='e1'` or an earlier `'pK'`), "
+            "and occasional short inline replies (`node_type='reply'` with `target_ref='e1'` or an earlier `'pK'`). "
+            "Let later users organically quote or bounce off earlier items in the same burst so the timeline feels genuinely alive. "
+            "Emit 1-3 concise lowercase tags per item."
+        )
+
+    return TimelineBurstSpec(
+        cartridge=cartridge,
+        space=space,
+        users=list(users),
+        allowed_node_types=allowed,
+        seed_nodes_by_ref=seed_nodes_by_ref,
+        attach_media_by_user=attach_media_by_user,
+        length_band_by_user=length_band_by_user,
+        cache_handle=cache_handle,
+        allow_discourse_model=allow_discourse_model,
+        system_instruction="\n".join(sys_lines),
+        prompt="\n\n".join(prompt_parts),
+        temperature=round(gen.uniform(0.88, 0.99), 3),
+    )
+
+
+def build_nested_subtree_prompt(
+    *,
+    db: Database,
+    project: Project,
+    anchor_node: ContentNode,
+    root_node: ContentNode,
+    cartridge: PlatformCartridge,
+    space: Space,
+    users: Sequence[User],
+    target_turns: int,
+    max_turns_by_user: Mapping[str, int],
+    cache_handle: StoryCacheHandle | None,
+    allow_discourse_model: bool,
+    zeitgeist: ZeitgeistState,
+    current_chapter_num: int,
+    wave_stage: str = "wave_2b",
+    overused_openers: Sequence[str] = (),
+    author_roles_by_id: Mapping[str, AccountRole] | None = None,
+    extra_nodes_by_id: Mapping[str, ContentNode] | None = None,
+    rng: random.Random | None = None,
+) -> NestedSubtreeSpec:
+    """Assemble one call generating 5-8 organically branching nested comment turns inside a thread."""
+    gen = rng if rng is not None else random
+    has_memes = bool(zeitgeist.active_memes_with_age)
+
+    sys_lines = [
+        "Any attached story text is serialized fiction read by willing fans.",
+        "You are simulating a multi-turn nested forum comment subtree where distinct community members reply to the thread and to each other.",
+        "Write each user as an ordinary online fan with a distinct voice, rhythm, mood, and angle.",
+        "Create real organic back-and-forth: agreements, sharp pushback, side tangents, jokes, and branching sub-chains.",
+        "When quoting a line with '>', quote a complete clause or sentence on its own line followed by a blank line (\\n\\n) before the reply text.",
+        "Never re-introduce or repeat a bit, framing, or complaint already in a user's recent posts (already_said)—build on it or move past it.",
+        "Stay grounded inside the story's own world and setting.",
+        f"Platform format constraints: {cartridge.format_constraints}",
+        f"Platform social dynamics: {cartridge.culture_physics}",
+    ]
+    if space.local_culture_note.strip():
+        sys_lines.append(
+            f"Local space culture ({space.display_name}): "
+            f"{_truncate_snippet(space.local_culture_note, 220)}"
+        )
+
+    attach_media_by_user: dict[str, bool] = {}
+    length_band_by_user: dict[str, LengthBand] = {}
+    roster_lines: list[str] = []
+    recent_by_user = _fetch_recent_user_snippets(db, project.id, users, limit_per_user=2, max_chars=90)
+
+    for u in users:
+        reg = compute_momentary_register(
+            u,
+            cartridge,
+            has_active_memes=has_memes,
+            is_reply=True,
+            node_type="reply",
+            rng=gen,
+        )
+        length_band_by_user[u.id] = reg.length_band
+        attach_media_by_user[u.id] = reg.attach_media
+        temp = u.temperament or UserTemperament()
+        band_short = {
+            "fragment": "fragment (2-10 words)",
+            "brief": "brief (10-25 words)",
+            "standard": "standard (25-75 words)",
+            "deep": "deep (75-160 words)",
+        }[reg.length_band]
+        max_t = max(1, int(max_turns_by_user.get(u.id, 1)))
+        media_hint = (
+            "include brief 1-sentence casual media_desc (reaction meme/cropped screenshot/rough edit/crude doodle, not polished art)"
+            if reg.attach_media
+            else "media_desc=null"
+        )
+        prior_snips = recent_by_user.get(u.id)
+        already_hint = (
+            " | already_said: [" + "; ".join(f'"{s}"' for s in prior_snips) + "]"
+            if prior_snips
+            else ""
+        )
+        roster_lines.append(
+            f"- author_id={u.id} | @{u.handle} | max_turns={max_t} | style: {u.style_fingerprint} | "
+            f"identity: {_truncate_snippet(u.identity_anchor, 110)} | "
+            f"temp(stub={temp.stubbornness:.2f}, fric={temp.friction:.2f}, irony={temp.irony_shield:.2f}) | "
+            f"length: {band_short} | focus: {reg.focus_mode} | {media_hint}{already_hint}"
+        )
+
+    thread_ctx = build_thread_context(
+        db,
+        project.id,
+        anchor_node,
+        cartridge,
+        author_roles_by_id=author_roles_by_id,
+        extra_nodes_by_id=extra_nodes_by_id,
+        compact=True,
+    )
+
+    prompt_parts: list[str] = [
+        f"Space: {space.display_name} | Current chapter: {current_chapter_num} | Stage: {wave_stage}",
+        thread_ctx,
+        "Assigned commenters (only use listed author_ids; honor each user's max_turns, style, length, and media rule):\n"
+        + "\n".join(roster_lines),
+    ]
+    if overused_openers:
+        prompt_parts.append(
+            "Overused opening phrases to avoid: "
+            + ", ".join(f'"{p}"' for p in overused_openers)
+        )
+    is_root_anchor = anchor_node.id == root_node.id
+    if is_root_anchor and target_turns >= 5:
+        task_instruction = (
+            f"Task: return JSON with `turns` containing exactly {target_turns} sequential comment turns "
+            "(`turn_ref`: 't1', 't2', ..., 'tN'). Structure this as a realistic branching forum comment section—"
+            "NOT a single linear chain: open 2-3 distinct top-level comments (`parent_ref='ROOT'`) reacting to "
+            "the OP from genuinely different angles, and attach the remaining 2-4 turns as nested replies "
+            "(`parent_ref='t1'`, `'t2'`, etc.) from DIFFERENT users branching off some of them (including at "
+            "least one 2-3 turn back-and-forth exchange). Never have a user reply to themselves. Emit 1-3 "
+            "concise lowercase tags per turn."
+        )
+    elif is_root_anchor:
+        task_instruction = (
+            f"Task: return JSON with `turns` containing exactly {target_turns} sequential comment turns "
+            "(`turn_ref`: 't1', 't2', ..., 'tN'). Structure this as a branching forum comment section—"
+            "NOT a single linear chain: open 2 distinct top-level comments (`parent_ref='ROOT'`) reacting to "
+            "the OP from different angles, and attach the remaining turns as nested replies (`parent_ref='t1'`, "
+            "`'t2'`, etc.) from DIFFERENT users branching off them. Never have a user reply to themselves. "
+            "Emit 1-3 concise lowercase tags per turn."
+        )
+    else:
+        task_instruction = (
+            f"Task: return JSON with `turns` containing exactly {target_turns} sequential comment turns "
+            "(`turn_ref`: 't1', 't2', ..., 'tN'). Branch organically off the TARGET comment (`parent_ref='anchor'`) "
+            "with 1-2 direct replies plus nested follow-ups (`parent_ref='t1'`, `'t2'`, etc.) from DIFFERENT "
+            "users so it reads like a real sub-thread debate rather than a single linear chain. Never have a "
+            "user reply to themselves. Emit 1-3 concise lowercase tags per turn."
+        )
+    prompt_parts.append(task_instruction)
+
+    return NestedSubtreeSpec(
+        anchor_node=anchor_node,
+        root_node=root_node,
+        cartridge=cartridge,
+        space=space,
+        users=list(users),
+        target_turns=target_turns,
+        max_turns_by_user={u.id: max(1, int(max_turns_by_user.get(u.id, 1))) for u in users},
+        attach_media_by_user=attach_media_by_user,
+        length_band_by_user=length_band_by_user,
+        cache_handle=cache_handle,
+        allow_discourse_model=allow_discourse_model,
+        system_instruction="\n".join(sys_lines),
+        prompt="\n\n".join(prompt_parts),
+        temperature=round(gen.uniform(0.86, 0.97), 3),
     )

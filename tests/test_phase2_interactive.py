@@ -554,3 +554,221 @@ def test_time_skip_multiday_spread_and_two_round_hiatus_replies(tmp_path: Path) 
             assert (n.sim_day, n.sim_timestamp) > (target.sim_day, target.sim_timestamp)
 
     assert len(in_tick_interactions) >= 4
+
+
+def test_time_skip_overhaul_latecomers_multi_root_revival_and_bursts(tmp_path: Path) -> None:
+    from backend.core.models import ReceiptRef
+
+    db = Database(tmp_path / "ts_overhaul.db")
+    db.init_schema()
+    proj = db.create_project("Hiatus Overhaul Story", "original", "niche")
+    spaces = db.list_spaces(proj.id)
+    space_ids = [s.space_id for s in spaces]
+    pw_sp = next(s for s in spaces if s.platform_id == "pwitter")
+    vd_sp = next(s for s in spaces if s.platform_id == "veddit")
+
+    db.insert_chapter(proj.id, 1, "Ch 1", "word " * 150, published_sim_day=1)
+    db.insert_chapter(proj.id, 2, "Ch 2", "word " * 150, published_sim_day=4)
+    db.update_project_chapter_state(proj.id, sim_day=4, last_chapter_num=2, last_chapter_sim_day=4)
+
+    users = [
+        _make_sim_user(
+            proj.id,
+            f"u{i}",
+            f"reader_{i}",
+            reading_status="caught_up",
+            last_chapter_read=2,
+            active_spaces=space_ids,
+        )
+        for i in range(16)
+    ]
+    db.insert_users(users)
+
+    t1 = db.create_tick(proj.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=1)
+    t2 = db.create_tick(proj.id, "chapter_drop", start_sim_day=4, sim_day=5, chapter_num=2)
+    prior_roots = [
+        ContentNode(
+            id=f"old_vd_{i}",
+            project_id=proj.id,
+            platform_id="veddit",
+            space_id=vd_sp.space_id,
+            parent_id=None,
+            root_id=f"old_vd_{i}",
+            node_type="fanwork" if i == 1 else "thread",
+            author_id=users[i].id,
+            tick_id=t1.id if i < 2 else t2.id,
+            stage="wave_1b",
+            sim_day=1 if i < 2 else 4,
+            sim_timestamp=f"Day 000{1 if i < 2 else 4} 10:0{i}",
+            payload=ContentNodePayload(
+                title=f"Old thread {i}",
+                body=f"Prior discussion body {i}.",
+                tags=["theory"],
+            ),
+            metrics=ContentNodeMetrics(likes=25 + i * 5, replies_count=3),
+            status="active",
+        )
+        for i in range(4)
+    ] + [
+        ContentNode(
+            id=f"old_pw_{i}",
+            project_id=proj.id,
+            platform_id="pwitter",
+            space_id=pw_sp.space_id,
+            parent_id=None,
+            root_id=f"old_pw_{i}",
+            node_type="post",
+            author_id=users[4 + i].id,
+            tick_id=t1.id if i == 0 else t2.id,
+            stage="wave_1b",
+            sim_day=1 if i == 0 else 4,
+            sim_timestamp=f"Day 000{1 if i == 0 else 4} 11:0{i}",
+            payload=ContentNodePayload(body=f"Prior microblog take {i}.", tags=["ch2"]),
+            metrics=ContentNodeMetrics(likes=40 + i * 10, replies_count=2),
+            status="active",
+        )
+        for i in range(2)
+    ]
+    db.insert_content_nodes(prior_roots)
+    db.upsert_zeitgeist(
+        proj.id,
+        4,
+        ZeitgeistState(
+            active_predictions=[
+                ReceiptRef(
+                    node_id="old_vd_0",
+                    author_handle=users[0].handle,
+                    chapter_num=1,
+                    note="Bold prediction",
+                )
+            ]
+        ),
+    )
+
+    router = LLMRouter(
+        LLMRouterConfig(min_explicit_cache_tokens=50000, retry_base_delay_seconds=0.0),
+        gemini_adapter=_FullEngineMockAdapter(),
+    )
+    engine = SimulationEngine(db, router, rng=random.Random(77))
+    tick = asyncio.run(engine.run_time_skip(proj.id, delta_days=7))
+
+    late_ids = tick.metadata.cache_stats.get("latecomer_user_ids", [])
+    assert len(late_ids) >= 1
+    for lid in late_ids:
+        lu = db.get_user(proj.id, lid)
+        assert lu is not None
+        assert lu.joined_sim_day > tick.start_sim_day
+        assert lu.reading_state is not None
+        lu.reading_state.validate_against_chapter(2)
+
+    ts_nodes = db.list_content_nodes(proj.id, tick_id=tick.id)
+    prior_root_ids = {r.id for r in prior_roots}
+    revived_roots = {
+        n.root_id for n in ts_nodes if n.root_id in prior_root_ids
+    } | {
+        n.payload.quoted_node_id
+        for n in ts_nodes
+        if n.payload.quoted_node_id in prior_root_ids
+    }
+    fresh_roots = [
+        n for n in ts_nodes if n.parent_id is None and n.payload.quoted_node_id is None
+    ]
+    assert len(revived_roots) >= 2
+    assert len(fresh_roots) >= 1
+    assert len({n.sim_day for n in ts_nodes}) >= 3
+    cs = tick.metadata.cache_stats
+    assert cs.get("explicit_caches_created", 0) == cs.get("explicit_caches_evicted", 0)
+
+
+def test_time_skip_wave_zero_backward_in_time_quotes_or_replies(tmp_path: Path) -> None:
+    """Regression test: no reply or quote in time_skip_wave (including timeline bursts) may precede its target."""
+    import json
+    import re
+
+    db = Database(tmp_path / "ts_causality.db")
+    db.init_schema()
+    proj = db.create_project("Causality Story", "original", "niche")
+    spaces = db.list_spaces(proj.id)
+    space_ids = [s.space_id for s in spaces]
+    db.insert_chapter(proj.id, 1, "Ch 1", "word " * 120, published_sim_day=1)
+    db.insert_chapter(proj.id, 2, "Ch 2", "word " * 120, published_sim_day=4)
+    db.update_project_chapter_state(proj.id, sim_day=4, last_chapter_num=2, last_chapter_sim_day=4)
+
+    users = [
+        _make_sim_user(
+            proj.id, f"u{i}", f"reader_{i}", reading_status="caught_up",
+            last_chapter_read=2, active_spaces=space_ids,
+        )
+        for i in range(14)
+    ]
+    db.insert_users(users)
+
+    class _LateQuoteAdapter(_FullEngineMockAdapter):
+        async def generate(self, **kwargs: Any) -> Any:
+            rm = kwargs.get("response_model")
+            prompt = kwargs.get("prompt", "")
+            if rm is not None and rm.__name__ == "_TimelineBurstOutput":
+                # Force burst items to quote the LAST seed ref (often a late-day Round 1 post) + chain quotes
+                slots = re.findall(r"slot=(p\d+)\s*\|\s*author_id=([^\s|]+)", prompt)
+                seed_refs = re.findall(r"ref=(e\d+)\s*\|", prompt)
+                last_seed = seed_refs[-1] if seed_refs else None
+                items = []
+                for idx, (sref, uid) in enumerate(slots):
+                    if idx == 0 and last_seed:
+                        items.append({
+                            "item_ref": sref,
+                            "author_id": uid,
+                            "node_type": "quote",
+                            "target_ref": last_seed,
+                            "body": "Quoting the late-day seed post.",
+                            "tags": ["hiatus"],
+                        })
+                    elif idx == 1 and slots:
+                        items.append({
+                            "item_ref": sref,
+                            "author_id": uid,
+                            "node_type": "quote",
+                            "target_ref": slots[0][0],
+                            "body": "Quoting the first quote in the burst.",
+                            "tags": ["hiatus"],
+                        })
+                    else:
+                        items.append({
+                            "item_ref": sref,
+                            "author_id": uid,
+                            "node_type": "post",
+                            "target_ref": None,
+                            "body": f"Hiatus post {idx}.",
+                            "tags": ["hiatus"],
+                        })
+                return ProviderResponse(text=json.dumps({"items": items}))
+            return await super().generate(**kwargs)
+
+    router = LLMRouter(
+        LLMRouterConfig(min_explicit_cache_tokens=50000, retry_base_delay_seconds=0.0),
+        gemini_adapter=_LateQuoteAdapter(),
+    )
+    engine = SimulationEngine(db, router, rng=random.Random(77))
+    tick = asyncio.run(engine.run_time_skip(proj.id, delta_days=7))
+    assert tick.status == "completed"
+
+    all_nodes = db.list_content_nodes(proj.id)
+    by_id = {n.id: n for n in all_nodes}
+    ts_nodes = [n for n in all_nodes if n.tick_id == tick.id]
+    assert ts_nodes
+
+    # Strictly unique timestamps
+    ts_list = [n.sim_timestamp for n in ts_nodes]
+    assert len(ts_list) == len(set(ts_list))
+
+    # Zero backward-in-time replies or quotes
+    checked_links = 0
+    for n in ts_nodes:
+        for ref_id in (n.parent_id, n.payload.quoted_node_id):
+            if ref_id and ref_id in by_id:
+                target = by_id[ref_id]
+                checked_links += 1
+                assert (n.sim_day, n.sim_timestamp) > (target.sim_day, target.sim_timestamp), (
+                    f"Time-travel link: {n.sim_timestamp} -> target {target.sim_timestamp}"
+                )
+    assert checked_links >= 2

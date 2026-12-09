@@ -150,3 +150,70 @@ def test_spawn_user_cohort_dedup_platform_siloing_and_guardrails(tmp_db: Databas
         assert empty == []
 
     asyncio.run(_run())
+
+
+def test_chunked_spawner_orthogonal_variance_and_handle_shapes(tmp_db: Database) -> None:
+    import statistics
+
+    async def _run() -> None:
+        p = tmp_db.create_project("Chunked Story", "original", "niche")
+        spaces = tmp_db.list_spaces(p.id)
+        default_spaces_by_platform: dict[str, list[str]] = {}
+        for s in spaces:
+            default_spaces_by_platform.setdefault(s.platform_id, []).append(s.space_id)
+
+        class _ChunkCountingAdapter(_SpawnerStubAdapter):
+            def __init__(self) -> None:
+                super().__init__(payload=None)
+                self.chunk_idx = 0
+
+            async def generate(self, **kwargs: Any) -> ProviderResponse:
+                self.prompts.append(kwargs["prompt"])
+                idx = self.chunk_idx
+                self.chunk_idx += 1
+                users = [
+                    {
+                        "handle": f"c{idx}_user_{j}",
+                        "display_name": f"u{idx}{j}",
+                        "identity_anchor": "Reads fast for tense standoffs and sharp dialogue.",
+                        "style_fingerprint": "lazy all-lowercase",
+                        "temperament": {
+                            "stubbornness": 0.5,
+                            "friction": 0.5,
+                            "irony_shield": 0.5,
+                            "effort": 0.5,
+                        },
+                        "current_lenses": ["tension"],
+                        "activity_drive": 0.5,
+                        "has_recurring_output_habit": False,
+                    }
+                    for j in range(6)
+                ]
+                return ProviderResponse(text=json.dumps({"users": users}))
+
+        adapter = _ChunkCountingAdapter()
+        router = LLMRouter(LLMRouterConfig(retry_base_delay_seconds=0.0), gemini_adapter=adapter)
+        spawned = await spawn_user_cohort(
+            router,
+            project=p,
+            signals=StorySignals(hook_categories=["mystery"]),
+            count=18,
+            current_chapter_num=1,
+            current_sim_day=0,
+            checkpoint_k=None,
+            existing_users=[],
+            default_spaces_by_platform=default_spaces_by_platform,
+            rng=random.Random(123),
+        )
+        assert len(spawned) == 18
+        assert len(adapter.prompts) == 3
+        assert "c0_user_0" in adapter.prompts[1]
+        assert "c1_user_0" in adapter.prompts[2]
+        assert "handle_shape=" in adapter.prompts[0]
+        # Python-enforced bimodal temperament variance even though stub returned constant 0.5
+        stub_vals = [u.temperament.stubbornness for u in spawned if u.temperament is not None]
+        fric_vals = [u.temperament.friction for u in spawned if u.temperament is not None]
+        assert statistics.stdev(stub_vals) > 0.15
+        assert statistics.stdev(fric_vals) > 0.15
+
+    asyncio.run(_run())

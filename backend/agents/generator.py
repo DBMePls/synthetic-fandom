@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import uuid
 from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.agents.broker import BrokeredPrompt, CrowdBatchSpec
+from backend.agents.broker import (
+    BrokeredPrompt,
+    CrowdBatchSpec,
+    NestedSubtreeSpec,
+    TimelineBurstSpec,
+)
+from backend.platforms.base import PlatformCartridge, requires_title
 from backend.agents.llm_router import (
     LLMRouter,
     StoryCacheHandle,
@@ -21,7 +28,6 @@ from backend.core.models import (
     NodeType,
     User,
 )
-from backend.platforms.base import PlatformCartridge
 
 _CREATIVE_HABIT_TERMS: tuple[str, ...] = (
     "visual",
@@ -59,6 +65,42 @@ class _CrowdBatchOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     replies: list[_CrowdReplyItem] = Field(default_factory=list)
+
+
+class _TimelineBurstItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_ref: str
+    author_id: str
+    node_type: NodeType
+    target_ref: str | None = None
+    title: str | None = None
+    body: str
+    media_desc: str | None = None
+    tags: list[str] = Field(default_factory=list, max_length=3)
+
+
+class _TimelineBurstOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[_TimelineBurstItem] = Field(default_factory=list)
+
+
+class _SubtreeTurnItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn_ref: str
+    parent_ref: str
+    author_id: str
+    body: str
+    media_desc: str | None = None
+    tags: list[str] = Field(default_factory=list, max_length=3)
+
+
+class _NestedSubtreeOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turns: list[_SubtreeTurnItem] = Field(default_factory=list)
 
 
 def _has_creative_output_habit(user: User) -> bool:
@@ -278,7 +320,6 @@ async def generate_wave_nodes(
             nodes.append(item)
     return nodes
 
-
 async def _generate_single_crowd_batch(
     router: LLMRouter,
     spec: CrowdBatchSpec,
@@ -354,7 +395,6 @@ async def _generate_single_crowd_batch(
         )
     return nodes
 
-
 async def generate_crowd_batch_nodes(
     router: LLMRouter,
     batch_specs: Sequence[CrowdBatchSpec],
@@ -392,6 +432,426 @@ async def generate_crowd_batch_nodes(
         if isinstance(item, Exception):
             if tracker is not None:
                 tracker.record_error(f"Isolated crowd batch error in {stage}: {item}")
+            continue
+        nodes.extend(item)
+    return nodes
+
+
+_TS_RE = re.compile(r"Day\s+(\d+)\s+(\d{2}):(\d{2})")
+
+
+def _parse_day_minute(sim_day: int, ts: str) -> tuple[int, int]:
+    m = _TS_RE.search(ts)
+    if m:
+        return int(m.group(1)), int(m.group(2)) * 60 + int(m.group(3))
+    return sim_day, 12 * 60
+
+
+def _ensure_strictly_after(
+    node_day: int,
+    ts: str,
+    ref_day: int,
+    ref_ts: str,
+    *,
+    max_day: int | None = None,
+    step_min: int = 3,
+) -> tuple[int, str]:
+    cur_day, cur_min = _parse_day_minute(node_day, ts)
+    r_day, r_min = _parse_day_minute(ref_day, ref_ts)
+    if (cur_day, cur_min) > (r_day, r_min):
+        return cur_day, ts
+    new_day = r_day
+    new_min = r_min + max(1, step_min)
+    if new_min > 1439:
+        if max_day is None or r_day < max_day:
+            new_day = r_day + 1
+            new_min = 8 * 60 + (step_min % 20)
+        else:
+            new_min = min(1439, r_min + 1)
+    return new_day, f"Day {new_day:04d} {new_min // 60:02d}:{new_min % 60:02d}"
+
+
+async def _generate_single_timeline_burst(
+    router: LLMRouter,
+    spec: TimelineBurstSpec,
+    *,
+    tick_id: str,
+    stage: str,
+    sim_day: int,
+    timestamps: Sequence[str],
+    sim_days: Sequence[int] | None = None,
+    tracker: TickUsageTracker | None = None,
+    allow_detached_overflow: bool = True,
+) -> list[ContentNode]:
+    role = (
+        "discourse"
+        if (spec.allow_discourse_model and spec.cache_handle is None)
+        else "cache_story"
+    )
+    res = await router.generate_structured(
+        spec.prompt,
+        response_model=_TimelineBurstOutput,
+        role=role,
+        system_instruction=spec.system_instruction,
+        temperature=spec.temperature,
+        cache_handle=spec.cache_handle,
+        tracker=tracker,
+        allow_detached_overflow=allow_detached_overflow,
+        thinking_budget_override=router.config.gemini_batch_thinking_budget,
+    )
+    if not res.ok or res.parsed is None:
+        return []
+
+    valid_users = {u.id: u for u in spec.users}
+    allowed_set = set(spec.allowed_node_types)
+    interactive_only = all(nt in ("reply", "quote") for nt in spec.allowed_node_types)
+    seen_authors: set[str] = set()
+    ref_to_node: dict[str, ContentNode] = dict(spec.seed_nodes_by_ref)
+    nodes: list[ContentNode] = []
+
+    for idx, item in enumerate(res.parsed.items):
+        uid = item.author_id.strip()
+        if uid not in valid_users or uid in seen_authors:
+            continue
+        body = item.body.strip()
+        if not body:
+            continue
+
+        ntype: NodeType = (
+            item.node_type if item.node_type in allowed_set else spec.allowed_node_types[0]
+        )
+        tref = (item.target_ref or "").strip()
+        target_node = ref_to_node.get(tref) if tref else None
+        if target_node is not None and target_node.author_id == uid:
+            target_node = None
+
+        parent_id: str | None = None
+        quoted_node_id: str | None = None
+        quoted_platform_id: str | None = None
+        node_id = uuid.uuid4().hex
+        root_id = node_id
+
+        if ntype == "reply":
+            if target_node is None or target_node.status != "active":
+                fallback_seed = next(
+                    (
+                        sn
+                        for sn in ref_to_node.values()
+                        if sn.status == "active" and sn.author_id != uid
+                    ),
+                    None,
+                )
+                if fallback_seed is not None:
+                    target_node = fallback_seed
+                elif not interactive_only and "post" in allowed_set:
+                    ntype = "post"
+                    target_node = None
+                else:
+                    continue
+            if ntype == "reply" and target_node is not None:
+                parent_id = target_node.id
+                root_id = target_node.root_id
+        elif ntype == "quote":
+            if target_node is None or target_node.status == "removed":
+                fallback_seed = next(
+                    (
+                        sn
+                        for sn in ref_to_node.values()
+                        if sn.status != "removed" and sn.author_id != uid
+                    ),
+                    None,
+                )
+                if fallback_seed is not None:
+                    target_node = fallback_seed
+                elif not interactive_only and "post" in allowed_set:
+                    ntype = "post"
+                    target_node = None
+                else:
+                    continue
+            if ntype == "quote" and target_node is not None:
+                quoted_node_id = target_node.id
+                if target_node.platform_id != spec.cartridge.platform_id:
+                    quoted_platform_id = target_node.platform_id
+
+        need_title = requires_title(spec.cartridge, ntype)
+        if need_title:
+            title: str | None = (
+                item.title.strip()
+                if (item.title and item.title.strip())
+                else _synthesize_fallback_title(body)
+            )
+        else:
+            title = None
+
+        if ntype == "fanwork":
+            media_desc: str | None = (
+                item.media_desc.strip()
+                if (item.media_desc and item.media_desc.strip())
+                else _synthesize_fallback_media_desc(title, body)
+            )
+        elif spec.attach_media_by_user.get(uid, False):
+            raw_media = (item.media_desc or "").strip()
+            media_desc = raw_media[:220].rstrip() if raw_media else None
+        else:
+            media_desc = None
+
+        tags = [t.strip().lower() for t in item.tags if t.strip()][:3] or ["discussion"]
+        ts = timestamps[idx] if idx < len(timestamps) else timestamps[-1]
+        node_day = (
+            sim_days[idx]
+            if (sim_days is not None and idx < len(sim_days))
+            else sim_day
+        )
+        if target_node is not None:
+            node_day, ts = _ensure_strictly_after(
+                node_day,
+                ts,
+                target_node.sim_day,
+                target_node.sim_timestamp,
+                max_day=sim_day,
+                step_min=2 + (idx % 5),
+            )
+
+        node = ContentNode(
+            id=node_id,
+            project_id=valid_users[uid].project_id,
+            platform_id=spec.cartridge.platform_id,
+            space_id=spec.space.space_id,
+            parent_id=parent_id,
+            root_id=root_id,
+            node_type=ntype,
+            author_id=uid,
+            tick_id=tick_id,
+            stage=stage,
+            sim_day=node_day,
+            sim_timestamp=ts,
+            payload=ContentNodePayload(
+                title=title,
+                body=body,
+                media_desc=media_desc,
+                tags=tags,
+                quoted_node_id=quoted_node_id,
+                quoted_platform_id=quoted_platform_id,
+                is_megathread=False,
+            ),
+            metrics=ContentNodeMetrics(),
+            status="active",
+        )
+        seen_authors.add(uid)
+        nodes.append(node)
+        iref = item.item_ref.strip()
+        if iref and iref not in ref_to_node:
+            ref_to_node[iref] = node
+
+    return nodes
+
+
+async def generate_timeline_burst_nodes(
+    router: LLMRouter,
+    burst_specs: Sequence[TimelineBurstSpec],
+    *,
+    tick_id: str,
+    stage: str,
+    sim_day: int,
+    timestamps_by_batch: Sequence[Sequence[str]],
+    sim_days_by_batch: Sequence[Sequence[int]] | None = None,
+    tracker: TickUsageTracker | None = None,
+    allow_detached_overflow: bool = True,
+) -> list[ContentNode]:
+    """Run concurrent timeline bursts (1 call per 6-10 distinct posts/quotes/replies)."""
+    if not burst_specs:
+        return []
+    tasks = [
+        _generate_single_timeline_burst(
+            router,
+            spec,
+            tick_id=tick_id,
+            stage=stage,
+            sim_day=sim_day,
+            timestamps=(
+                timestamps_by_batch[idx]
+                if idx < len(timestamps_by_batch) and timestamps_by_batch[idx]
+                else [f"Day {sim_day:04d} 10:30"]
+            ),
+            sim_days=(
+                sim_days_by_batch[idx]
+                if (sim_days_by_batch is not None and idx < len(sim_days_by_batch))
+                else None
+            ),
+            tracker=tracker,
+            allow_detached_overflow=allow_detached_overflow,
+        )
+        for idx, spec in enumerate(burst_specs)
+    ]
+    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+    nodes: list[ContentNode] = []
+    for item in raw_results:
+        if isinstance(item, Exception):
+            if tracker is not None:
+                tracker.record_error(f"Isolated timeline burst error in {stage}: {item}")
+            continue
+        nodes.extend(item)
+    return nodes
+
+
+async def _generate_single_nested_subtree(
+    router: LLMRouter,
+    spec: NestedSubtreeSpec,
+    *,
+    tick_id: str,
+    stage: str,
+    sim_day: int,
+    timestamps: Sequence[str],
+    sim_days: Sequence[int] | None = None,
+    tracker: TickUsageTracker | None = None,
+    allow_detached_overflow: bool = True,
+) -> list[ContentNode]:
+    if spec.anchor_node.status != "active" or spec.root_node.status != "active":
+        return []
+
+    role = (
+        "discourse"
+        if (spec.allow_discourse_model and spec.cache_handle is None)
+        else "cache_story"
+    )
+    res = await router.generate_structured(
+        spec.prompt,
+        response_model=_NestedSubtreeOutput,
+        role=role,
+        system_instruction=spec.system_instruction,
+        temperature=spec.temperature,
+        cache_handle=spec.cache_handle,
+        tracker=tracker,
+        allow_detached_overflow=allow_detached_overflow,
+        thinking_budget_override=router.config.gemini_batch_thinking_budget,
+    )
+    if not res.ok or res.parsed is None:
+        return []
+
+    valid_users = {u.id: u for u in spec.users}
+    turns_used: dict[str, int] = {}
+    ref_to_node: dict[str, ContentNode] = {"anchor": spec.anchor_node}
+    nodes: list[ContentNode] = []
+
+    for idx, turn in enumerate(res.parsed.turns):
+        uid = turn.author_id.strip()
+        if uid not in valid_users:
+            continue
+        max_t = spec.max_turns_by_user.get(uid, 1)
+        if turns_used.get(uid, 0) >= max_t:
+            continue
+        body = turn.body.strip()
+        if not body:
+            continue
+
+        pref = turn.parent_ref.strip()
+        if pref.lower() in ("anchor", "root"):
+            parent_node = spec.anchor_node
+        else:
+            parent_node = ref_to_node.get(pref, spec.anchor_node)
+        if parent_node.author_id == uid:
+            if spec.anchor_node.author_id != uid:
+                parent_node = spec.anchor_node
+            else:
+                continue
+
+        if spec.attach_media_by_user.get(uid, False):
+            raw_media = (turn.media_desc or "").strip()
+            media_desc = raw_media[:220].rstrip() if raw_media else None
+        else:
+            media_desc = None
+
+        tags = [t.strip().lower() for t in turn.tags if t.strip()][:3] or ["discussion"]
+        ts = timestamps[idx] if idx < len(timestamps) else timestamps[-1]
+        node_day = (
+            sim_days[idx]
+            if (sim_days is not None and idx < len(sim_days))
+            else sim_day
+        )
+        node_day, ts = _ensure_strictly_after(
+            node_day,
+            ts,
+            parent_node.sim_day,
+            parent_node.sim_timestamp,
+            max_day=sim_day,
+            step_min=2 + (idx % 4),
+        )
+
+        node = ContentNode(
+            id=uuid.uuid4().hex,
+            project_id=spec.anchor_node.project_id,
+            platform_id=spec.cartridge.platform_id,
+            space_id=spec.space.space_id,
+            parent_id=parent_node.id,
+            root_id=spec.root_node.id,
+            node_type="reply",
+            author_id=uid,
+            tick_id=tick_id,
+            stage=stage,
+            sim_day=node_day,
+            sim_timestamp=ts,
+            payload=ContentNodePayload(
+                title=None,
+                body=body,
+                media_desc=media_desc,
+                tags=tags,
+                is_megathread=False,
+            ),
+            metrics=ContentNodeMetrics(),
+            status="active",
+        )
+        turns_used[uid] = turns_used.get(uid, 0) + 1
+        nodes.append(node)
+        tref = turn.turn_ref.strip()
+        if tref and tref not in ref_to_node:
+            ref_to_node[tref] = node
+
+    return nodes
+
+
+async def generate_nested_subtree_nodes(
+    router: LLMRouter,
+    subtree_specs: Sequence[NestedSubtreeSpec],
+    *,
+    tick_id: str,
+    stage: str,
+    sim_day: int,
+    timestamps_by_batch: Sequence[Sequence[str]],
+    sim_days_by_batch: Sequence[Sequence[int]] | None = None,
+    tracker: TickUsageTracker | None = None,
+    allow_detached_overflow: bool = True,
+) -> list[ContentNode]:
+    """Run concurrent nested comment subtree bursts (1 call per 5-8 branching turns)."""
+    if not subtree_specs:
+        return []
+    tasks = [
+        _generate_single_nested_subtree(
+            router,
+            spec,
+            tick_id=tick_id,
+            stage=stage,
+            sim_day=sim_day,
+            timestamps=(
+                timestamps_by_batch[idx]
+                if idx < len(timestamps_by_batch) and timestamps_by_batch[idx]
+                else [f"Day {sim_day:04d} 11:30"]
+            ),
+            sim_days=(
+                sim_days_by_batch[idx]
+                if (sim_days_by_batch is not None and idx < len(sim_days_by_batch))
+                else None
+            ),
+            tracker=tracker,
+            allow_detached_overflow=allow_detached_overflow,
+        )
+        for idx, spec in enumerate(subtree_specs)
+    ]
+    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+    nodes: list[ContentNode] = []
+    for item in raw_results:
+        if isinstance(item, Exception):
+            if tracker is not None:
+                tracker.record_error(f"Isolated nested subtree error in {stage}: {item}")
             continue
         nodes.extend(item)
     return nodes

@@ -240,7 +240,7 @@ def test_compact_wave2_reply_prompt_size_and_word_ceilings(tmp_path: Path) -> No
         eras=eras,
     )
     assert len(bp.prompt) <= 3000
-    assert "ALWAYS overrides Writing mechanics" in bp.prompt
+    assert "Length (" in bp.prompt
     assert "Release metadata:" not in bp.prompt
     assert "Era One" not in bp.prompt
     assert "Notable past posts:" not in bp.prompt
@@ -875,9 +875,10 @@ def test_length_band_distributions_and_anti_dead_internet_rules(tmp_path: Path) 
         wave_stage="wave_1b", current_chapter_num=1, current_sim_day=1, current_tick_id=tick.id,
         zeitgeist=ZeitgeistState(), story_access=access, register=reg,
     )
-    assert "NEVER use semicolons (;)" in bp.system_instruction
-    assert "Honestly," in bp.system_instruction
-    assert "natural online bluntness" in bp.system_instruction
+    assert "ordinary online community member" in bp.system_instruction
+    assert "Stay grounded inside the story's own world" in bp.system_instruction
+    assert "NEVER use semicolons (;)" not in bp.system_instruction
+    assert len(bp.system_instruction) < 1500
 
 
 def test_cast_diversity_per_tick_cap_and_softened_skew(tmp_path: Path) -> None:
@@ -1125,7 +1126,14 @@ def test_hybrid_batched_crowd_density_knowledge_walls_and_prior_tick(tmp_path: P
 
         async def generate(self, **kwargs: Any) -> ProviderResponse:
             rm = kwargs.get("response_model")
-            if rm is not None and rm.__name__ == "_CrowdBatchOutput":
+            prompt = kwargs.get("prompt", "")
+            if rm is not None and (
+                rm.__name__ == "_CrowdBatchOutput"
+                or (
+                    rm.__name__ in ("_TimelineBurstOutput", "_NestedSubtreeOutput")
+                    and "Stage: wave_2b" in prompt
+                )
+            ):
                 self.crowd_calls += 1
             return await super().generate(**kwargs)
 

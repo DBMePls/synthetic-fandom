@@ -271,4 +271,211 @@ def test_thread_context_self_memory_openers_and_feed_routing(tmp_db: Database) -
     assert bp.requires_title is False
     assert bp.target_node_id == "r2"
     assert "honestly i think" in bp.prompt
-    assert "Respond directly to what the target author just said" in bp.prompt
+    assert "Reply directly to what the target user just said" in bp.prompt
+
+
+def test_focal_anchor_knowledge_wall_blocks_behind_and_osmosis(tmp_db: Database) -> None:
+    from backend.agents.broker import build_timeline_burst_prompt
+
+    p = tmp_db.create_project("Anchor Wall Story", "original", "niche")
+    pw = get_cartridge("pwitter")
+    space = tmp_db.get_space(p.id, "pwitter:global")
+    assert space is not None
+    tick = tmp_db.create_tick(p.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=2)
+
+    u_cu = tmp_db.insert_user(
+        make_sim_user(p.id, "cu", reading_state=ReadingState(status="caught_up", last_chapter_read=2))
+    )
+    u_bh = tmp_db.insert_user(
+        make_sim_user(p.id, "bh", reading_state=ReadingState(status="behind", last_chapter_read=1))
+    )
+    u_dr = tmp_db.insert_user(
+        make_sim_user(p.id, "dr", reading_state=ReadingState(status="dropped_lurking", last_chapter_read=1))
+    )
+    u_os = tmp_db.insert_user(
+        make_sim_user(p.id, "os", reading_state=ReadingState(status="osmosis_only", last_chapter_read=0))
+    )
+
+    secret_anchor = "split the iron gate in four minutes"
+    for u, should_see in [(u_cu, True), (u_bh, False), (u_dr, False), (u_os, False)]:
+        bp = build_agent_prompt(
+            db=tmp_db,
+            project=p,
+            user=u,
+            cartridge=pw,
+            space=space,
+            node_type="post",
+            wave_stage="wave_1b",
+            current_chapter_num=2,
+            current_sim_day=1,
+            current_tick_id=tick.id,
+            zeitgeist=ZeitgeistState(),
+            story_access=resolve_story_access(
+                u, current_chapter_num=2, wave_stage="wave_1b", full_story_cache=None,
+                checkpoint_cache=None, checkpoint_k=1, latest_chapter=None, project=p,
+            ),
+            register=compute_momentary_register(u, pw, rng=random.Random(1)),
+            focal_anchor=secret_anchor,
+        )
+        assert (secret_anchor in bp.prompt) is should_see
+
+    burst = build_timeline_burst_prompt(
+        project=p,
+        cartridge=pw,
+        space=space,
+        users=[u_cu, u_bh, u_os],
+        allowed_node_types=["post"],
+        cache_handle=None,
+        allow_discourse_model=True,
+        zeitgeist=ZeitgeistState(),
+        current_chapter_num=2,
+        focal_anchor_by_user={
+            u_cu.id: "anchor_for_caught_up",
+            u_bh.id: "anchor_for_behind_blocked",
+            u_os.id: "anchor_for_osmosis_blocked",
+        },
+        rng=random.Random(2),
+    )
+    assert "anchor_for_caught_up" in burst.prompt
+    assert "anchor_for_behind_blocked" not in burst.prompt
+    assert "anchor_for_osmosis_blocked" not in burst.prompt
+
+
+def test_select_feed_candidates_soft_decay_priority_and_root_spread(tmp_db: Database) -> None:
+    p = tmp_db.create_project("Spread Story", "original", "niche")
+    vd = get_cartridge("veddit")
+    u1 = tmp_db.insert_user(
+        make_sim_user(
+            p.id, "u1", reading_state=ReadingState(status="caught_up", last_chapter_read=2),
+            active_platforms=["veddit"], active_spaces=["veddit:v/story"],
+        )
+    )
+    u2 = tmp_db.insert_user(make_sim_user(p.id, "u2", active_platforms=["veddit"], active_spaces=["veddit:v/story"]))
+    t1 = tmp_db.create_tick(p.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=1)
+
+    r_old = make_content_node(
+        p, t1, u2.id, node_id="r_old", platform_id="veddit", space_id="veddit:v/story",
+        node_type="thread", title="Old prediction", body="Old bold prediction.",
+    ).model_copy(update={"sim_day": 1})
+    r_recent = make_content_node(
+        p, t1, u2.id, node_id="r_recent", platform_id="veddit", space_id="veddit:v/story",
+        node_type="thread", title="Recent thread", body="Recent take.",
+    ).model_copy(update={"sim_day": 10})
+    nodes = [r_old, r_recent]
+    nodes_by_id = {n.id: n for n in nodes}
+
+    # With soft decay + priority boost + r_recent already targeted, r_old ranks first
+    ranked = select_feed_candidates(
+        u1,
+        vd,
+        nodes,
+        nodes_by_id=nodes_by_id,
+        author_reputations={},
+        action_type="reply",
+        current_chapter_num=2,
+        current_sim_day=12,
+        already_targeted_root_counts={"r_recent": 2},
+        recency_decay_rate=0.02,
+        priority_node_ids={"r_old"},
+        rng=random.Random(5),
+        limit=2,
+    )
+    assert [n.id for n in ranked] == ["r_old", "r_recent"]
+
+
+def test_self_memory_anti_flanderization_single_and_batched_prompts(tmp_db: Database) -> None:
+    from backend.agents.broker import (
+        build_crowd_batch_prompt,
+        build_nested_subtree_prompt,
+        build_timeline_burst_prompt,
+    )
+
+    p = tmp_db.create_project("Memory Story", "original", "niche")
+    vd = get_cartridge("veddit")
+    pw = get_cartridge("pwitter")
+    vd_space = next(s for s in tmp_db.list_spaces(p.id) if s.platform_id == "veddit")
+    pw_space = next(s for s in tmp_db.list_spaces(p.id) if s.platform_id == "pwitter")
+
+    u1 = tmp_db.insert_user(
+        make_sim_user(
+            p.id, "u1", reading_state=ReadingState(status="caught_up", last_chapter_read=2),
+            active_platforms=["veddit", "pwitter"], active_spaces=[vd_space.space_id, pw_space.space_id],
+        )
+    )
+    u2 = tmp_db.insert_user(
+        make_sim_user(
+            p.id, "u2", reading_state=ReadingState(status="caught_up", last_chapter_read=2),
+            active_platforms=["veddit", "pwitter"], active_spaces=[vd_space.space_id, pw_space.space_id],
+        )
+    )
+    t1 = tmp_db.create_tick(p.id, "chapter_drop", start_sim_day=1, sim_day=2, chapter_num=1)
+    t2 = tmp_db.create_tick(p.id, "chapter_drop", start_sim_day=2, sim_day=3, chapter_num=2)
+
+    prior_post = make_content_node(
+        p, t1, u1.id, node_id="prior_1", platform_id="veddit", space_id=vd_space.space_id,
+        node_type="thread", title="Old bit", body="I thought this was cozy slice of life.",
+    )
+    root = make_content_node(
+        p, t2, u2.id, node_id="root_2", platform_id="veddit", space_id=vd_space.space_id,
+        node_type="thread", title="Ch 2 thread", body="Chapter 2 was intense.",
+    )
+    tmp_db.insert_content_nodes([prior_post, root])
+
+    mem_ctx = build_self_memory_context(tmp_db, p.id, u1.id, current_tick_id=t2.id)
+    assert "I thought this was cozy slice of life." in mem_ctx
+    assert "never re-introduce or repeat" in mem_ctx.lower()
+
+    reg = compute_momentary_register(u1, vd, rng=random.Random(1))
+    access = resolve_story_access(
+        u1, current_chapter_num=2, wave_stage="wave_2a", full_story_cache=None,
+        checkpoint_cache=None, checkpoint_k=None, latest_chapter=None, project=p, force_detached=True,
+    )
+    single = build_agent_prompt(
+        db=tmp_db, project=p, user=u1, cartridge=vd, space=vd_space, node_type="reply",
+        wave_stage="wave_2a", current_chapter_num=2, current_sim_day=3, current_tick_id=t2.id,
+        zeitgeist=ZeitgeistState(), story_access=access, register=reg, target_node=root,
+    )
+    assert "never re-introduce or repeat" in single.system_instruction.lower()
+    assert "I thought this was cozy slice of life." in single.prompt
+
+    st = build_nested_subtree_prompt(
+        db=tmp_db, project=p, anchor_node=root, root_node=root, cartridge=vd, space=vd_space,
+        users=[u1, u2], target_turns=5, max_turns_by_user={u1.id: 3, u2.id: 3},
+        cache_handle=None, allow_discourse_model=True, zeitgeist=ZeitgeistState(),
+        current_chapter_num=2, rng=random.Random(2),
+    )
+    assert "already_said" in st.prompt
+    assert "I thought this was cozy slice of life." in st.prompt
+    assert "never re-introduce or repeat" in st.system_instruction.lower()
+    assert "parent_ref='ROOT'" in st.prompt
+    assert "NOT a single linear chain" in st.prompt
+
+    tb = build_timeline_burst_prompt(
+        project=p, cartridge=pw, space=pw_space, users=[u1, u2],
+        allowed_node_types=["post", "quote", "reply"], cache_handle=None,
+        allow_discourse_model=True, zeitgeist=ZeitgeistState(), current_chapter_num=2,
+        db=tmp_db, rng=random.Random(3),
+    )
+    assert "already_said" in tb.prompt
+    assert "I thought this was cozy slice of life." in tb.prompt
+    assert "never re-introduce or repeat" in tb.system_instruction.lower()
+
+    cb = build_crowd_batch_prompt(
+        db=tmp_db, project=p, target_node=root, root_node=root, cartridge=vd, space=vd_space,
+        users=[u1, u2], cache_handle=None, allow_discourse_model=True,
+        zeitgeist=ZeitgeistState(), current_chapter_num=2, rng=random.Random(4),
+    )
+    assert "already_said" in cb.prompt
+    assert "I thought this was cozy slice of life." in cb.prompt
+    assert "never re-introduce or repeat" in cb.system_instruction.lower()
+
+    # Thread context marks viewer's own earlier sibling comment so agents never self-quote
+    own_sib = make_content_node(
+        p, t2, u1.id, node_id="sib_own", platform_id="veddit", space_id=vd_space.space_id,
+        node_type="reply", parent_id="root_2", root_id="root_2", body="My own earlier reply.",
+    )
+    tmp_db.insert_content_nodes([own_sib])
+    tctx = build_thread_context(
+        tmp_db, p.id, root, vd, handle_by_id={u1.id: u1.handle, u2.id: u2.handle}, viewer_user_id=u1.id
+    )
+    assert "YOUR OWN EARLIER COMMENT" in tctx

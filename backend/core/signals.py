@@ -16,6 +16,7 @@ class _RawStorySignals(BaseModel):
     pacing_tempo: float = Field(default=0.5, ge=0.0, le=1.0)
     hook_categories: list[str] = Field(default_factory=list, max_length=6)
     demographic_attractors: dict[str, float] = Field(default_factory=dict)
+    focal_anchors: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator("hook_categories")
     @classmethod
@@ -38,6 +39,86 @@ class _RawStorySignals(BaseModel):
             if key:
                 cleaned[key] = round(max(0.0, min(1.0, float(v))), 4)
         return cleaned
+
+
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _verify_verbatim_anchors(
+    raw_anchors: Sequence[str],
+    raw_text: str,
+    *,
+    max_items: int = 8,
+) -> list[str]:
+    """Keep only contiguous verbatim substrings (3-14 words) present in raw_text."""
+    norm_text_lower = _normalize_ws(raw_text).lower()
+    if not norm_text_lower:
+        return []
+    seen: set[str] = set()
+    verified: list[str] = []
+    for raw in raw_anchors:
+        cleaned = _normalize_ws(raw.strip().strip("\"'“”‘’"))
+        if not cleaned:
+            continue
+        words = cleaned.split()
+        if not (3 <= len(words) <= 14):
+            continue
+        key = cleaned.lower()
+        if key in seen or key not in norm_text_lower:
+            continue
+        seen.add(key)
+        verified.append(cleaned)
+        if len(verified) >= max_items:
+            break
+    return verified
+
+
+def _fallback_verbatim_anchors(
+    raw_text: str,
+    *,
+    target_count: int = 6,
+    existing: Sequence[str] = (),
+) -> list[str]:
+    """Deterministically extract evenly spaced verbatim 5-8 word phrases from distinct paragraphs."""
+    out = list(existing)
+    seen = {a.lower() for a in out}
+    paragraphs = [
+        _normalize_ws(p)
+        for p in raw_text.splitlines()
+        if len(_normalize_ws(p).split()) >= 8
+    ]
+    if not paragraphs:
+        words = _normalize_ws(raw_text).split()
+        if len(words) >= 6:
+            paragraphs = [" ".join(words)]
+        else:
+            return out
+
+    needed = max(0, target_count - len(out))
+    if needed == 0:
+        return out
+
+    step = max(1, len(paragraphs) // max(1, needed))
+    candidates = [paragraphs[i] for i in range(0, len(paragraphs), step)]
+    if len(candidates) < needed:
+        for p in paragraphs:
+            if p not in candidates:
+                candidates.append(p)
+
+    for para in candidates:
+        if len(out) >= target_count:
+            break
+        words = para.split()
+        start = min(max(0, len(words) // 4), max(0, len(words) - 6))
+        phrase = " ".join(words[start : start + 7]).strip(" ,;:")
+        if len(phrase.split()) < 3:
+            continue
+        key = phrase.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(phrase)
+    return out[:target_count]
 
 
 def build_cadence_trend(
@@ -208,6 +289,7 @@ async def extract_chapter_signals(
         "- pacing_tempo (0.0 to 1.0: slow/deliberate to rapid/escalating)",
         "- hook_categories (up to 6 concise lowercase abstract thematic or structural descriptors)",
         "- demographic_attractors (mapping of concise lowercase reader-interest descriptors to 0.0-1.0 weights)",
+        "- focal_anchors (5 to 8 short VERBATIM phrases copied word-for-word from distinct scenes or moments spread across the beginning, middle, and end of the chapter; each 3 to 12 exact consecutive words from the text—zero paraphrasing or summarization)",
         "Base all values strictly on the submitted text.",
     ]
     if work_type == "fanfiction" and fandom_context.strip():
@@ -227,12 +309,18 @@ async def extract_chapter_signals(
 
     if result.ok and result.parsed is not None:
         raw = result.parsed
+        verified_anchors = _verify_verbatim_anchors(raw.focal_anchors, raw_text)
+        if len(verified_anchors) < 4 and len(raw_text.split()) >= 40:
+            verified_anchors = _fallback_verbatim_anchors(
+                raw_text, target_count=6, existing=verified_anchors
+            )
         provisional = StorySignals(
             tone_maturity=raw.tone_maturity,
             volatility_potential=raw.volatility_potential,
             pacing_tempo=raw.pacing_tempo,
             hook_categories=raw.hook_categories,
             demographic_attractors=raw.demographic_attractors,
+            focal_anchors=verified_anchors,
             drift_score=0.0,
         )
         drift = compute_drift_score(provisional, historical)

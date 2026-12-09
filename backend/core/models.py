@@ -33,6 +33,7 @@ FeedRankingStrategy = Literal[
     "chronological",
 ]
 LengthBand = Literal["fragment", "brief", "standard", "deep"]
+BatchBurstMode = Literal["timeline_burst", "nested_subtree", "flat_replies"]
 
 CANONICAL_STAGES: dict[TickType, tuple[str, ...]] = {
     "chapter_drop": (
@@ -117,6 +118,7 @@ class StorySignals(BaseModel):
     pacing_tempo: float = Field(default=0.5, ge=0.0, le=1.0)
     hook_categories: list[str] = Field(default_factory=list)
     demographic_attractors: dict[str, float] = Field(default_factory=dict)
+    focal_anchors: list[str] = Field(default_factory=list)
     drift_score: float = Field(default=0.0, ge=0.0, le=1.0)
 
 

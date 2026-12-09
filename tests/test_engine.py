@@ -121,6 +121,59 @@ class _FullEngineMockAdapter:
                 cached_tokens=50 if cache_handle else 0,
                 completion_tokens=45,
             )
+        if name == "_TimelineBurstOutput":
+            import re as _re
+
+            aids = _re.findall(r"author_id=([a-zA-Z0-9_-]+)", prompt)
+            interactive_only = "Allowed node_types: reply" in prompt or "Allowed node_types: quote" in prompt
+            has_seed = "ref=e1" in prompt
+            items = []
+            for idx, aid in enumerate(aids):
+                if interactive_only:
+                    ntype = "quote" if (idx % 2 == 1 and "quote" in prompt) else "reply"
+                    tref = "e1" if has_seed else (f"p{idx}" if idx > 0 else None)
+                else:
+                    ntype = "quote" if (idx > 0 and idx % 3 == 0) else "post"
+                    tref = f"p{idx}" if ntype == "quote" else None
+                items.append(
+                    {
+                        "item_ref": f"p{idx + 1}",
+                        "author_id": aid,
+                        "node_type": ntype,
+                        "target_ref": tref,
+                        "title": None,
+                        "body": f"Timeline burst post {self.call_count}_{idx}.",
+                        "media_desc": None,
+                        "tags": ["burst"],
+                    }
+                )
+            return ProviderResponse(
+                text=json.dumps({"items": items}),
+                prompt_tokens=110,
+                cached_tokens=60 if cache_handle else 0,
+                completion_tokens=65,
+            )
+        if name == "_NestedSubtreeOutput":
+            import re as _re
+
+            aids = _re.findall(r"author_id=([a-zA-Z0-9_-]+)", prompt)
+            turns = [
+                {
+                    "turn_ref": f"t{idx + 1}",
+                    "parent_ref": "anchor" if idx == 0 else f"t{idx}",
+                    "author_id": aid,
+                    "body": f"Nested subtree reply {self.call_count}_{idx}.",
+                    "media_desc": None,
+                    "tags": ["discussion"],
+                }
+                for idx, aid in enumerate(aids)
+            ]
+            return ProviderResponse(
+                text=json.dumps({"turns": turns}),
+                prompt_tokens=110,
+                cached_tokens=60 if cache_handle else 0,
+                completion_tokens=65,
+            )
         if name == "_MacroAftermathOutput":
             return ProviderResponse(
                 text=json.dumps(
@@ -277,5 +330,142 @@ def test_mid_tick_crash_and_clean_resume_no_duplicates(tmp_db: Database) -> None
         resumed_again = await engine.resume_tick(failed_tick_id)
         assert resumed_again.status == "completed"
         assert tmp_db.get_project(p.id).sim_day == 1
+
+    asyncio.run(_run())
+
+
+def test_megathread_nested_subtree_batches_niche_and_breakout(tmp_db: Database) -> None:
+    import backend.core.engine as engine_mod
+
+    async def _run() -> None:
+        for preset, min_batches in (("niche", 2), ("breakout", 3)):
+            p = tmp_db.create_project(f"Mega {preset}", "original", preset)
+            adapter = _FullEngineMockAdapter()
+            router = LLMRouter(
+                LLMRouterConfig(min_explicit_cache_tokens=1000, retry_base_delay_seconds=0.0),
+                gemini_adapter=adapter,
+            )
+            engine = SimulationEngine(tmp_db, router, rng=random.Random(303))
+
+            mega_batches = 0
+            standalone_batches = 0
+            orig_st = engine_mod.generate_nested_subtree_nodes
+
+            async def _spy_st(r: Any, specs: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal mega_batches, standalone_batches
+                for sp_item in specs:
+                    if sp_item.root_node.payload.is_megathread:
+                        mega_batches += 1
+                    else:
+                        standalone_batches += 1
+                return await orig_st(r, specs, *args, **kwargs)
+
+            engine_mod.generate_nested_subtree_nodes = _spy_st  # type: ignore[assignment]
+            try:
+                t1 = await engine.run_chapter_drop(
+                    p.id,
+                    title="Chapter 1: The Apex of the Sun",
+                    raw_text="The sun rose over the citadel as the riders crossed the pass.",
+                )
+            finally:
+                engine_mod.generate_nested_subtree_nodes = orig_st
+
+            assert t1.status == "completed"
+            megas = [
+                n
+                for n in tmp_db.list_content_nodes(p.id, tick_id=t1.id)
+                if n.payload.is_megathread
+            ]
+            assert megas
+            assert megas[0].payload.title == "[Discussion] Chapter 1: The Apex of the Sun"
+            assert "Chapter 1: Chapter 1:" not in (megas[0].payload.title or "")
+            assert mega_batches >= min_batches, f"{preset} expected >= {min_batches} mega batches, got {mega_batches}"
+            assert standalone_batches >= 1, f"{preset} standalone threads should still get nested subtrees"
+
+    asyncio.run(_run())
+
+
+def test_wave3_knowledge_wall_blocks_behind_users_from_current_chapter_bursts(tmp_db: Database) -> None:
+    import backend.core.engine as engine_mod
+    from backend.agents.broker import build_timeline_burst_prompt
+    from backend.core.models import ReadingState, ZeitgeistState
+    from backend.platforms.registry import get_cartridge
+    from tests.conftest import make_content_node, make_sim_user
+
+    async def _run() -> None:
+        p = tmp_db.create_project("Wall Story", "original", "niche")
+        adapter = _FullEngineMockAdapter()
+        router = LLMRouter(
+            LLMRouterConfig(min_explicit_cache_tokens=1000, retry_base_delay_seconds=0.0),
+            gemini_adapter=adapter,
+        )
+        engine = SimulationEngine(tmp_db, router, rng=random.Random(404))
+
+        await engine.run_chapter_drop(p.id, title="Chapter 1: Dawn", raw_text="Chapter one prose.")
+
+        # Ensure several active users are behind at Ch 1 before Ch 2 drops
+        pw_space = next(s for s in tmp_db.list_spaces(p.id) if s.platform_id == "pwitter")
+        behind_ids: set[str] = set()
+        for i in range(4):
+            bu = tmp_db.insert_user(
+                make_sim_user(
+                    p.id,
+                    f"behind_w3_{i}",
+                    reading_state=ReadingState(status="behind", last_chapter_read=1),
+                    active_platforms=["pwitter"],
+                    active_spaces=[pw_space.space_id],
+                )
+            )
+            behind_ids.add(bu.id)
+
+        w3_burst_users: list[Any] = []
+        orig_tb = engine_mod.build_timeline_burst_prompt
+
+        def _spy_tb(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("wave_stage") == "wave_3":
+                w3_burst_users.extend(kwargs.get("users", ()))
+            return orig_tb(*args, **kwargs)
+
+        engine_mod.build_timeline_burst_prompt = _spy_tb  # type: ignore[assignment]
+        try:
+            t2 = await engine.run_chapter_drop(
+                p.id, title="Chapter 2: Ash", raw_text="Chapter two prose with spoilers."
+            )
+        finally:
+            engine_mod.build_timeline_burst_prompt = orig_tb
+
+        assert t2.status == "completed"
+        # No behind (last_chapter_read < 2) user may enter a current-chapter wave_3 timeline burst
+        for u in w3_burst_users:
+            assert u.reading_state is not None
+            assert u.reading_state.status == "caught_up"
+
+        # Defense-in-depth: build_timeline_burst_prompt strips seed_nodes & dominant_vibe for behind users
+        behind_user = tmp_db.get_user(p.id, next(iter(behind_ids)))
+        assert behind_user is not None
+        behind_user = behind_user.model_copy(
+            update={"reading_state": ReadingState(status="behind", last_chapter_read=1)}
+        )
+        ch2_seed = make_content_node(
+            p, t2, next(iter(behind_ids)), node_id="ch2_spoiler_seed",
+            platform_id="pwitter", space_id=pw_space.space_id,
+            body="MASSIVE_CH2_SPOILER_TEXT",
+        )
+        spec = build_timeline_burst_prompt(
+            project=p,
+            cartridge=get_cartridge("pwitter"),
+            space=pw_space,
+            users=[behind_user],
+            allowed_node_types=["post", "quote"],
+            cache_handle=None,
+            allow_discourse_model=True,
+            zeitgeist=ZeitgeistState(dominant_vibe="CH2_DOMINANT_VIBE_SPOILER"),
+            current_chapter_num=2,
+            wave_stage="wave_3",
+            seed_nodes=[ch2_seed],
+            rng=random.Random(1),
+        )
+        assert "MASSIVE_CH2_SPOILER_TEXT" not in spec.prompt
+        assert "CH2_DOMINANT_VIBE_SPOILER" not in spec.prompt
 
     asyncio.run(_run())
