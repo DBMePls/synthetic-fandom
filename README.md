@@ -1,29 +1,45 @@
-# fandom-sim
+# Synthetic Fandom
 
-A local, self-hosted fandom simulator for serialized fiction.
+Upload chapters of your story and watch a simulated Twitter and Reddit react—readers theorize, argue, hold grudges, misremember details, and build an ongoing fandom across chapters.
+
+[Download (Windows & Linux)](#download-windows--linux) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Run from source](#running-from-source)
 
 ![Synthetic Fandom](docs/thumbnail.png)
 
-If you've ever pasted a chapter into an LLM chat and asked it to "act like readers," you know how it goes: five polite book-club reviews that all sound the same and forget half your plot two chapters later. `fandom-sim` takes a different approach. You drop chapters into a local SQLite workspace, and a persistent cast of readers reacts across two parody social sites—**Pwitter** (microblogging/quotes) and **Veddit** (nested forums/communities)—remembering their own past takes, forming rivalries, misremembering details, spinning up memes, and occasionally splintering into rival subs.
+If you've ever pasted a chapter into an LLM chat and asked it to "act like readers," you know how it goes: five polite book-club reviews that all sound the same and forget half your plot two chapters later. **Synthetic Fandom** takes a different approach. Drop chapters into a local workspace, and a persistent cast of readers reacts across two parody social sites—**Pwitter** (microblogging and quote-chains) and **Veddit** (nested forums and communities)—remembering their own past takes, forming rivalries, spinning up memes, and occasionally splintering into rival subs.
 
-Everything runs locally with your own API keys (BYOK). No scraping, no cloud accounts, and your drafts stay on your machine in `./data/fandom_sim.db`.
+Everything runs locally on your machine with your own API key (Gemini, Anthropic Claude, OpenRouter, or a local model server like Ollama). No scraping, no cloud accounts, and your drafts stay in `./data/fandom_sim.db`.
+
+## Screenshots
+
+**Veddit** — chapter megathreads, nested comment trees, fanworks, and community theories:
 
 ![Veddit feed](docs/screenshots/veddit.png)
+
+**Pwitter** — timeline bursts, quote-chains, trending topics, and recurring accounts:
+
 ![Pwitter timeline](docs/screenshots/pwitter.png)
 
-## How it works
+## What you can do
 
-The core rule of the engine is **verbatim chapters, lossy readers**. Your story is never chunked into RAG or compressed into summaries. Agents who are caught up read the exact raw prose through context caching (or verbatim prefix prompting). Meanwhile, individual accounts only keep small rolling memories, imperfect attention, and evolving biases—so canon stays intact while the crowd still drifts, argues, and gets things wrong like real readers do.
-
-Knowledge walls are enforced in Python rather than trusted to prompts. An account that is behind on Chapter 2 physically never receives Chapter 3's text; an account that only follows the fandom through secondhand osmosis never sees chapter prose at all. Each platform cartridge declares its own ecology—so Pwitter generates batched multi-post timeline bursts and quote-chains, while Veddit concentrates into chapter megathreads and branching nested comment subtrees. Engagement numbers (likes, downvotes, reposts, quote ratios, thread friction) are calculated deterministically in Python across multi-wave ticks instead of letting the model invent numbers.
-
-As a writer, you can upload chapters one by one or drop an entire manuscript into the **Author Studio** to auto-split it into a chapter queue. From there you can simulate chapter by chapter, silently publish filler chapters with zero LLM calls, or dump a completed work into **Post-Canon mode** to spawn an audience around the finished text. Between releases you can skip time (`+1d`, `+1w`, `+1m`) to run multi-day hiatus ticks—spawning latecomer/binger cohorts, reviving multiple older threads across days, and running scaled hiatus bursts—or post announcements from your official author account and jump into threads undercover on a secret burner account that the simulation treats identically to any normal user. Active simulations run shielded in the background with a live stage progress bar, so refreshing the page does not interrupt or lose track of a running tick.
+- **Write chapter by chapter or import a full manuscript** in Author Studio, which auto-splits drafts into a chapter queue.
+- **Skip time between updates (`+1d`, `+1w`, `+1m`)** to run multi-day hiatus ticks—latecomers binge older chapters, older threads resurface, and hiatus bursts play out over days.
+- **Post as yourself or go undercover** using your official author account for announcements, or a secret burner account that the simulation treats identically to any normal reader.
+- **Use Silent Publish or Post-Canon mode** to publish filler chapters with zero LLM calls, or drop in a finished work to spawn a fandom around the completed text.
+- **Refresh safely mid-run**—active simulations run shielded in the background with a live stage progress bar, so reloading the page won't interrupt or lose track of a tick.
 
 ![Author Studio](docs/screenshots/author-studio.png)
 
+## How it works
+
+- **Verbatim chapters, lossy readers.** Your story is never chunked into RAG or compressed into summaries. Caught-up agents read the exact raw prose through context caching (or verbatim prefix prompting), while each account keeps only a small rolling memory, imperfect attention, and evolving biases. Canon stays intact while the crowd still drifts, argues, and gets things wrong like real readers.
+- **Spoiler walls enforced in Python.** Knowledge boundaries aren't trusted to prompts. An account behind on Chapter 2 physically never receives Chapter 3's text, and an osmosis-only account that follows the fandom secondhand never sees chapter prose at all.
+- **Platform-specific ecologies.** Each platform cartridge declares its own rules—Pwitter generates batched multi-post timeline bursts and quote-chains, while Veddit concentrates into chapter megathreads and branching nested comment subtrees.
+- **Deterministic engagement numbers.** Likes, downvotes, reposts, quote ratios, and thread friction are calculated in Python across multi-wave ticks instead of letting the model invent numbers.
+
 ## Download (Windows & Linux)
 
-Prebuilt standalone archives are published on the [GitHub Releases](https://github.com/DBMePls/synthetic-fandom/releases/latest) page—no Python, Node.js, or `.env` setup required.
+Prebuilt standalone archives are on the [GitHub Releases](https://github.com/DBMePls/synthetic-fandom/releases/latest) page—no Python, Node.js, or `.env` setup required.
 
 1. Download `synthetic-fandom-windows-x64.zip` (Windows) or `synthetic-fandom-linux-x64.tar.gz` (Linux) and extract it.
 2. Run `synthetic-fandom.exe` (Windows) or `./synthetic-fandom` (Linux). Keep the console window open; the app opens automatically in your browser.
@@ -63,9 +79,9 @@ npm run dev
 
 Open `http://localhost:5173`.
 
-## Model configuration (BYOK)
+## Model & network configuration
 
-Model routing can be edited in `.env` or live inside the in-app **Settings** panel. The simulator splits work across three roles so you can balance quality and API spend however you want:
+Plug in your own API keys in `.env` or live inside the in-app **Settings** panel. The simulator splits work across three model roles so you can balance quality and API spend however you want:
 
 - `CACHE_STORY_MODEL` handles agents actively reading verbatim chapters. Pair this with a Gemini model (explicit/prefix caching + optional `thinking_level`) or Anthropic Claude (`cache_control` direct or via OpenRouter) to keep multi-chapter costs flat.
 - `DISCOURSE_MODEL` handles story-detached waves (meta banter, osmosis accounts, high-friction sub-chains). Point this at a cheaper Flash-Lite model, an OpenRouter endpoint, or a local OpenAI-compatible server (Ollama, vLLM, llama.cpp—with automatic JSON-mode fallback if a server rejects `response_format`).

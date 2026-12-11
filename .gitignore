@@ -48,6 +48,7 @@ logs/
 tmp/
 .tmp/
 scratch/
+/screenshot/
 codebase_bundle*.txt
 
 # Python & build artifacts
