@@ -1,6 +1,6 @@
 # Synthetic Fandom
 
-Upload chapters of your story and watch a simulated Twitter and Reddit react—readers theorize, argue, hold grudges, misremember details, and build an ongoing fandom across chapters.
+Upload chapters of your story and watch simulated Twitter- and Reddit-style feeds react—readers theorize, argue, hold grudges, misremember details, and build an ongoing fandom across chapters.
 
 [Download (Windows & Linux)](#download-windows--linux) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Run from source](#running-from-source)
 
